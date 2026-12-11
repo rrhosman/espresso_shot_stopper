@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "bookoo.h"
+#include "idle_timer.h"
 #include "shot.h"
 
 static std::vector<std::string> ev;
@@ -16,6 +17,18 @@ static const ShotConfig cfg = {10000, 250, 300, 90000, 0.0f, false};
 static void dump(const char* name) { printf("%s:", name); for (auto& e : ev) printf(" %s", e.c_str()); printf("\n"); }
 
 int main() {
+    // User activity and an active shot both postpone sleep, including across wraparound.
+    { IdleTimer idle; idle.activity(1000);
+      assert(!idle.expired(300999, 300000, false));
+      assert(idle.expired(301000, 300000, false));
+      idle.activity(301000);
+      assert(!idle.expired(601000, 300000, true));
+      assert(!idle.expired(900999, 300000, false));
+      assert(idle.expired(901000, 300000, false));
+      idle.activity(0xFFFFFF00u);
+      assert(!idle.expired(0x000000F3u, 500, false));
+      assert(idle.expired(0x000000F4u, 500, false)); }
+
     // --- normal shot: weight rises 2 g/s after 12 s, target 36 g
     { ev.clear(); ShotController s(cfg, btn, sc); T = 1000; assert(s.start(T));
       for (T = 1000; T < 60000; T += 5) { float w = T > 13000 ? (T - 13000) * 0.002f : 0; s.tick(T, w, true, 36.0f); }

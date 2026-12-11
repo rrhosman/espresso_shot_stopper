@@ -10,10 +10,16 @@
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <Wire.h>
+#include <atomic>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <esp_bt.h>
+#include <esp_sleep.h>
 #include <lvgl.h>
 
 #include "bookoo.h"
 #include "config.h"
+#include "idle_timer.h"
 #include "shot.h"
 
 // ============================================================================
@@ -149,6 +155,16 @@ static volatile uint8_t  gBattery     = 0;
 static volatile uint32_t gLastFrameMs = 0;
 
 static QueueHandle_t gCmdQueue;   // bookoo::Frame, loop() -> BLE task
+static std::atomic<bool> gSleepRequested(false);
+static std::atomic<bool> gBleStopped(false);
+static IdleTimer gIdleTimer;
+static bool gIgnoreWakeTouch = false;
+static uint32_t gWakeGuardStart = 0;
+
+static const gpio_num_t kSleepHeldPins[] = {
+    (gpio_num_t)BREW_PIN, (gpio_num_t)PIN_PWR_1, (gpio_num_t)PIN_PWR_2,
+    (gpio_num_t)PIN_TOUCH_RST, (gpio_num_t)PIN_LCD_BL
+};
 
 static void queueScaleCmd(uint8_t cmd, uint8_t v1 = 0, uint8_t v2 = 0) {
     bookoo::Frame f = bookoo::makeCmd(cmd, v1, v2);
@@ -211,6 +227,12 @@ static void bleTask(void*) {
     NimBLERemoteCharacteristic* cmdChr = nullptr;
 
     for (;;) {
+        if (gSleepRequested.load()) {
+            NimBLEDevice::deinit(false);
+            gBleStopped.store(true);
+            vTaskDelete(nullptr);
+            return;
+        }
         if (!client->isConnected()) {
             gConnected = false;
             cmdChr     = nullptr;
@@ -361,6 +383,7 @@ static void handleKnobSwitch() {
 
     bool pressed = (digitalRead(PIN_ENC_SW) == LOW);
     uint32_t now = millis();
+    if (pressed) gIdleTimer.activity(now);
 
     if (pressed && !lastPressed) {
         pressStart  = now;
@@ -418,7 +441,12 @@ static void touchCb(lv_indev_drv_t*, lv_indev_data_t* data) {
     bool ok = Wire.endTransmission(false) == 0 && Wire.requestFrom(0x15, 5) == 5;
     if (ok) for (int i = 0; i < 5; i++) b[i] = Wire.read();
 
-    if (ok && b[0] > 0) {
+    bool touched = ok && b[0] > 0;
+    if (touched) gIdleTimer.activity(millis());
+    if (gIgnoreWakeTouch) {
+        if (!touched && millis() - gWakeGuardStart >= 500) gIgnoreWakeTouch = false;
+        data->state = LV_INDEV_STATE_REL;
+    } else if (touched) {
         data->state   = LV_INDEV_STATE_PR;
         data->point.x = ((b[1] & 0x0F) << 8) | b[2];
         data->point.y = ((b[3] & 0x0F) << 8) | b[4];
@@ -553,12 +581,75 @@ static void updateUi() {
                                             : lv_color_hex(0x444444), 0);
 }
 
+static void enterDeepSleep() {
+    if (digitalRead(PIN_TOUCH_INT) == LOW) {
+        Serial.println("Sleep deferred: touch interrupt is active");
+        gIdleTimer.activity(millis());
+        return;
+    }
+
+    esp_err_t err = esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_TOUCH_INT, 0);
+    if (err == ESP_OK) err = rtc_gpio_pullup_en((gpio_num_t)PIN_TOUCH_INT);
+    if (err == ESP_OK) err = rtc_gpio_pulldown_dis((gpio_num_t)PIN_TOUCH_INT);
+    if (err != ESP_OK) {
+        Serial.printf("Cannot configure touch wake: %s\n", esp_err_to_name(err));
+        gIdleTimer.activity(millis());
+        return;
+    }
+
+    showMessage("Going to sleep...");
+    updateUi();
+    lv_timer_handler();
+    gSleepRequested.store(true);
+    uint32_t start = millis();
+    while (!gBleStopped.load()) {
+        if (millis() - start >= 30000) {
+            Serial.println("BLE shutdown timed out; restarting");
+            ESP.restart();
+        }
+        delay(10);
+    }
+    if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
+        Serial.println("BLE controller did not stop; restarting");
+        ESP.restart();
+    }
+
+    pinMode(BREW_PIN, INPUT);
+    digitalWrite(PIN_LCD_BL, LOW);
+    for (gpio_num_t pin : kSleepHeldPins) {
+        err = gpio_hold_en(pin);
+        if (err != ESP_OK) {
+            Serial.printf("Cannot hold GPIO %d for sleep: %s; restarting\n",
+                          (int)pin, esp_err_to_name(err));
+            ESP.restart();
+        }
+    }
+    gpio_deep_sleep_hold_en();
+    Serial.println("Entering deep sleep; touch to wake");
+    Serial.flush();
+    esp_deep_sleep_start();
+}
+
 // ============================================================================
 //  setup / loop
 // ============================================================================
 void setup() {
     // Release the button before initializing the rest of the application.
     pinMode(BREW_PIN, INPUT);
+    pinMode(PIN_PWR_1, OUTPUT); digitalWrite(PIN_PWR_1, HIGH);
+    pinMode(PIN_PWR_2, OUTPUT); digitalWrite(PIN_PWR_2, HIGH);
+    pinMode(PIN_TOUCH_RST, OUTPUT); digitalWrite(PIN_TOUCH_RST, HIGH);
+    pinMode(PIN_LCD_BL, OUTPUT); digitalWrite(PIN_LCD_BL, LOW);
+    gpio_deep_sleep_hold_dis();
+    for (gpio_num_t pin : kSleepHeldPins) {
+        ESP_ERROR_CHECK(gpio_hold_dis(pin));
+    }
+
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+        gIgnoreWakeTouch = true;
+        gWakeGuardStart = millis();
+        ESP_ERROR_CHECK(rtc_gpio_deinit((gpio_num_t)PIN_TOUCH_INT));
+    }
 
     Serial.begin(115200);
 
@@ -617,6 +708,7 @@ void setup() {
 
     gCmdQueue = xQueueCreate(8, sizeof(bookoo::Frame));
     xTaskCreatePinnedToCore(bleTask, "ble", 8192, NULL, 2, NULL, 0);
+    gIdleTimer.activity(millis());
 }
 
 void loop() {
@@ -624,6 +716,12 @@ void loop() {
     // Shot timing first, so screen drawing can never delay a button edge by more than one frame.
     shot.tick(millis(), gWeight, scaleOk(), targetG());
 
+    static int32_t lastEncoderCount = 0;
+    int32_t encoderCount = encCount;
+    if (encoderCount != lastEncoderCount) {
+        lastEncoderCount = encoderCount;
+        gIdleTimer.activity(millis());
+    }
     handleKnob();
     handleKnobSwitch();
     saveTargetIfIdle();
@@ -634,5 +732,6 @@ void loop() {
         updateUi();
     }
     lv_timer_handler();
+    if (gIdleTimer.expired(millis(), SLEEP_IDLE_MS, shot.active())) enterDeepSleep();
     delay(2);
 }

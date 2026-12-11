@@ -17,6 +17,7 @@
 #define MAX_SHOT_MS           90000   // safety: stop the shot no matter what after this long
 #define STOP_OFFSET_G         0.0f    // stop this many grams BEFORE target (to allow for drips). 0 = stop at target
 #define START_MAX_WEIGHT_G    5.0f    // refuse to start if the scale reads more than this (i.e. it was not tared)
+#define SLEEP_IDLE_MS         300000  // deep sleep after 5 minutes without user activity
 
 // ---- Scale -----------------------------------------------------------------
 // 0 = user tares the scale by hand (default). 1 = display sends "tare + start timer".

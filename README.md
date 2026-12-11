@@ -14,6 +14,15 @@ CrowPanel 1.46" rotary display + Bookoo Themis Ultra + Bambino Plus.
 Tap **STOP** at any time to end the shot early. The shot is also stopped automatically
 if the scale disconnects or after 90 s.
 
+After five minutes without touch or knob activity, the device enters deep sleep.
+It never sleeps during a software-controlled shot; manual machine-button presses
+are not detected. Touching the screen should wake it; that first touch does not
+start a shot. Deep sleep restarts the firmware and the scale reconnects.
+Touch wake relies on the touch controller remaining powered and its interrupt being
+connected to GPIO13, so verify it on your board revision. If touch does not wake
+the board, reset or power-cycle it. The knob switch on GPIO41 cannot wake ESP32-S3
+from deep sleep without additional wiring.
+
 ## Requirements & Prerequisites
 
 ### Hardware
@@ -89,7 +98,7 @@ If you prefer using Arduino IDE (version 2.x recommended):
    - `lvgl` @ **8.3.11**
    - `NimBLE-Arduino` @ **1.4.3**
 3. **Prepare the Sketch & LVGL Configuration**:
-   - Put `bookoo.h`, `config.h`, `main.cpp`, and `shot.h` into an `espresso_shot_stopper` sketch folder.
+   - Put `bookoo.h`, `config.h`, `idle_timer.h`, `main.cpp`, and `shot.h` into an `espresso_shot_stopper` sketch folder.
    - Rename `main.cpp` to `espresso_shot_stopper.ino`.
    - Copy `include/lv_conf.h` into your Arduino libraries folder directly next to the `lvgl` directory (or inside your sketch root if configured).
 4. **Configure Board Settings under `Tools`**:
@@ -121,7 +130,7 @@ If you prefer using Arduino IDE (version 2.x recommended):
 
 PlatformIO: open this folder, then Upload. Library versions are pinned in `platformio.ini`.
 
-Arduino IDE instead: put the four files from `src/` in a sketch folder (rename `main.cpp`
+Arduino IDE instead: put the files from `src/` in a sketch folder (rename `main.cpp`
 to `<folder>.ino`), copy `include/lv_conf.h` next to the `lvgl` library folder, install
 LovyanGFX 1.2.7, lvgl 8.3.11, NimBLE-Arduino 1.4.3, ESP32 core 2.0.14, and select
 ESP32S3 Dev Module / 16MB flash / OPI PSRAM / USB CDC On Boot: Enabled.
@@ -133,6 +142,7 @@ If the build can't find `Panel_ST77961`, use the LovyanGFX copy from Elecrow's r
 
 | Define | Default | Meaning |
 |---|---|---|
+| `SLEEP_IDLE_MS` | 300000 | deep-sleep timeout after user activity, in milliseconds |
 | `TARE_ON_START` | 0 | 1 = display tares the scale when START is tapped |
 | `START_HOLD_MS` | 10000 | length of the start press |
 | `STOP_PRESS_MS` | 250 | length of the stop press |
