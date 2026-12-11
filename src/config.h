@@ -6,13 +6,9 @@
 // ---- Bambino Plus button output --------------------------------------------
 // GPIO that "presses" the Bambino button (through an optocoupler / relay -
 // never wire the ESP32 pin straight onto the Bambino's control board).
-// 44 = RX pin of the UART connector. CHECK THIS against the schematic for
-// your board revision before wiring; any free GPIO works.
-#define BREW_PIN              44
-// 1 = pin goes LOW to press (opto LED wired 3V3 -> resistor -> LED -> pin).
-//     Safe choice: pins that idle/boot high cannot press the button by accident.
-// 0 = pin goes HIGH to press (pin -> resistor -> LED -> GND).
-#define BREW_PIN_ACTIVE_LOW   1
+// Input (high impedance) when released; output HIGH when pressed.
+// Check the GPIO connection against the schematic for your board revision.
+#define BREW_PIN               4
 
 // ---- Shot sequence ---------------------------------------------------------
 #define START_HOLD_MS         10000   // hold the button this long to start the shot

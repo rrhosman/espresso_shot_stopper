@@ -110,7 +110,10 @@ If you prefer using Arduino IDE (version 2.x recommended):
   (Or set `FORCE_FLOW_MODE 1` in `src/config.h` to have the display switch it.)
 - **Check `BREW_PIN` in `src/config.h`** against the board schematic, and wire it to the
   Bambino button through an optocoupler or small relay across the button contacts.
-  Default wiring (`BREW_PIN_ACTIVE_LOW 1`): 3V3 -> 330 ohm -> opto LED -> `BREW_PIN`.
+  The GPIO is high-impedance when released and drives HIGH when pressed; an optocoupler
+  LED must be wired from `BREW_PIN` through a current-limiting resistor to GND.
+  Do not connect the GPIO directly to the machine control board. A driven HIGH is
+  not electrically isolated and can cause contention or back-power another circuit.
 - Dry-run first: leave the Bambino unplugged from the opto, open the serial monitor,
   and watch the `button DOWN / up` lines while pouring water onto the scale.
 

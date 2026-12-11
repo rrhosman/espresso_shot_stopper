@@ -258,7 +258,12 @@ static bool     gDemoMode    = false;
 static uint32_t gDemoStartMs = 0;
 
 static void setBrewButton(bool pressed) {
-    digitalWrite(BREW_PIN, (pressed ^ (bool)BREW_PIN_ACTIVE_LOW) ? HIGH : LOW);
+    if (pressed) {
+        digitalWrite(BREW_PIN, HIGH);
+        pinMode(BREW_PIN, OUTPUT);
+    } else {
+        pinMode(BREW_PIN, INPUT);
+    }
     Serial.printf("[%lu] button %s\n", millis(), pressed ? "DOWN" : "up");
 }
 
@@ -552,10 +557,8 @@ static void updateUi() {
 //  setup / loop
 // ============================================================================
 void setup() {
-    // Button output first, in its released state, before anything else can go wrong.
-    digitalWrite(BREW_PIN, BREW_PIN_ACTIVE_LOW ? HIGH : LOW);
-    pinMode(BREW_PIN, OUTPUT);
-    digitalWrite(BREW_PIN, BREW_PIN_ACTIVE_LOW ? HIGH : LOW);
+    // Release the button before initializing the rest of the application.
+    pinMode(BREW_PIN, INPUT);
 
     Serial.begin(115200);
 
