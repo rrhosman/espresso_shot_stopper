@@ -196,7 +196,7 @@ class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
         // "OOKOO" rather than "BOOKOO": one firmware drops the leading B.
         if (upper.indexOf("OOKOO_SC") < 0) return;
         if (strlen(SCALE_NAME_FILTER) && name.indexOf(SCALE_NAME_FILTER) < 0) return;
-        Serial.printf("Found scale: %s\n", name.c_str());
+        Serial.printf("Found scale: %s\r\n", name.c_str());
         gScaleAddr  = dev->getAddress();
         gScaleFound = true;
         NimBLEDevice::getScan()->stop();
@@ -229,6 +229,7 @@ static void bleTask(void*) {
 
     for (;;) {
         if (gSleepRequested.load()) {
+            Serial.println("BLE task stopping for sleep");
             NimBLEDevice::deinit(true);
             gBleStopped.store(true);
             vTaskDelete(nullptr);
@@ -239,7 +240,7 @@ static void bleTask(void*) {
             cmdChr     = nullptr;
 
             if (!gScaleFound) {
-                scan->start(3, false);   // blocks up to 3 s
+                scan->start(1, false);   // Short scan slices let sleep requests stop BLE promptly.
                 scan->clearResults();
                 continue;
             }
@@ -269,7 +270,7 @@ static void bleTask(void*) {
         bookoo::Frame f;
         if (xQueueReceive(gCmdQueue, &f, pdMS_TO_TICKS(100)) == pdTRUE && cmdChr && gConnected) {
             bool ok = cmdChr->writeValue(f.b, sizeof(f.b), cmdChr->canWrite());
-            Serial.printf("Scale cmd %02X %s\n", f.b[2], ok ? "ok" : "FAILED");
+            Serial.printf("Scale cmd %02X %s\r\n", f.b[2], ok ? "ok" : "FAILED");
         }
     }
 }
@@ -287,7 +288,7 @@ static void setBrewButton(bool pressed) {
     } else {
         pinMode(BREW_PIN, INPUT);
     }
-    Serial.printf("[%lu] Bambino button output %s\n",
+    Serial.printf("[%lu] Bambino button output %s\r\n",
                   millis(), pressed ? "DOWN" : "up");
 }
 
@@ -367,6 +368,8 @@ static void handleKnob() {
                          (int32_t)(TARGET_MIN_G * 10), (int32_t)(TARGET_MAX_G * 10));
     targetDirty  = true;
     targetEditMs = now;
+    Serial.printf("Target weight set to %ld.%ld g\r\n",
+                  (long)(targetDg / 10), (long)(targetDg % 10));
 }
 
 static void saveTargetIfIdle() {
@@ -382,8 +385,11 @@ static void startShot(uint32_t now) {
     if (shot.active()) return;
     if (!scaleOk()) {
         showMessage("No scale (hold knob for demo)");
+        Serial.println("START refused: scale is not connected");
     } else if (!gDemoMode && !TARE_ON_START && gWeight > START_MAX_WEIGHT_G) {
         showMessage("Tare the scale first");
+        Serial.printf("START refused: weight %.1f g is above the %.1f g limit\r\n",
+                      gWeight, (float)START_MAX_WEIGHT_G);
     } else {
         if (gDemoMode) {
             gWeight      = 0.0f;
@@ -407,6 +413,9 @@ static void handleKnobSwitch() {
         return;
     }
     if (pressed) gIdleTimer.activity(now);
+    if (pressed != lastPressed) {
+        Serial.println(pressed ? "Knob switch DOWN" : "Knob switch UP");
+    }
 
     if (pressed && !lastPressed) {
         pressStart  = now;
@@ -419,6 +428,7 @@ static void handleKnobSwitch() {
             gScaleTimer = 0;
             gBattery    = 100;
             showMessage(gDemoMode ? "Demo scale ON" : "Demo scale OFF");
+            Serial.printf("Demo scale %s\r\n", gDemoMode ? "ON" : "OFF");
         }
     } else if (!pressed && lastPressed && !longHandled && (now - pressStart >= 30)) {
         // Short click on knob switch triggers START / STOP.
@@ -457,10 +467,19 @@ static bool readTouchPacket(uint8_t* b) {
 static void touchCb(lv_indev_drv_t*, lv_indev_data_t* data) {
     // CST816: reg 0x02 = finger count, 0x03..0x06 = X hi/lo, Y hi/lo.
     // The chip sleeps (and NACKs) when nothing touches it - that just means "released".
+    static bool wasTouched = false;
     uint8_t b[5] = {0};
     bool ok = readTouchPacket(b);
 
     bool touched = ok && b[0] > 0;
+    if (touched && !wasTouched) {
+        uint16_t x = ((b[1] & 0x0F) << 8) | b[2];
+        uint16_t y = ((b[3] & 0x0F) << 8) | b[4];
+        Serial.printf("Touch DOWN x=%u y=%u\r\n", x, y);
+    } else if (!touched && wasTouched) {
+        Serial.println("Touch UP");
+    }
+    wasTouched = touched;
     if (touched) gIdleTimer.activity(millis());
     if (gIgnoreWakeTouch) {
         if (!touched && millis() - gWakeGuardStart >= 500) gIgnoreWakeTouch = false;
@@ -489,8 +508,8 @@ static void enterLowPowerSleep();
 enum UiControlZone { UI_ZONE_OFF, UI_ZONE_TARE, UI_ZONE_START };
 static const int kScreenWidth = 360;
 static const int kButtonHeight = 120;
-static const int kTopButtonWidth = 170;
-static const int kTopButtonGap = 20;
+static const int kTopButtonWidth = 175;
+static const int kTopButtonGap = 10;
 static const int kBottomButtonY = 240;
 
 static void showMessage(const char* m) {
@@ -499,16 +518,26 @@ static void showMessage(const char* m) {
 }
 
 static void onStartButton(lv_event_t*) {
+    Serial.printf("Screen button %s pressed\r\n", shot.active() ? "STOP" : "START");
     uint32_t now = millis();
     if (shot.active()) shot.stop(now);
     else startShot(now);
 }
 
 static void onOffButton(lv_event_t*) {
-    if (!shot.active()) uiSleepRequested = true;
+    Serial.printf("Screen button OFF pressed (scale=%s)\r\n",
+                  scaleOk() ? "connected" : "disconnected");
+    if (shot.active()) {
+        Serial.println("OFF ignored while a shot is active");
+        return;
+    }
+    uiSleepRequested = true;
+    Serial.println("OFF requested low-power sleep");
 }
 
 static void onTareButton(lv_event_t*) {
+    Serial.printf("Screen button TARE pressed (scale=%s)\r\n",
+                  scaleOk() ? "connected" : "disconnected");
     if (shot.active()) {
         showMessage("Stop shot before tare");
     } else if (!scaleOk()) {
@@ -660,27 +689,40 @@ static void updateUi() {
                               (int)(targetDg / 10), (int)(targetDg % 10));
     }
 
+    bool tareDisabled = active || !ok;
+    bool startDisabled = !ok && !active;
     if (active) {
         setButtonPalette(uiOffSector, 0x484844, 0x333532, 0x5D605C);
-        setButtonPalette(uiTareSector, 0x484844, 0x333532, 0x5D605C);
-        setButtonPalette(uiStartSector, 0xA94F40, 0x793A31, 0xD17E6D);
     } else {
         setButtonPalette(uiOffSector, 0x965A4B, 0x704035, 0xC08A75);
+    }
+    if (tareDisabled) {
+        setButtonPalette(uiTareSector, 0x484844, 0x333532, 0x5D605C);
+    } else {
         setButtonPalette(uiTareSector, 0x526E70, 0x354F51, 0x819B96);
+    }
+    if (active) {
+        setButtonPalette(uiStartSector, 0xA94F40, 0x793A31, 0xD17E6D);
+    } else if (startDisabled) {
+        setButtonPalette(uiStartSector, 0x484844, 0x333532, 0x5D605C);
+    } else {
         setButtonPalette(uiStartSector, 0x4C805C, 0x2D5E40, 0x89A58A);
     }
     lv_obj_set_style_text_color(uiOffLabel,
                                 active ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
     lv_obj_set_style_text_color(uiTareLabel,
-                                active ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
+                                tareDisabled ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
+    lv_obj_set_style_text_color(uiStartLabel,
+                                startDisabled ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
     if (active) {
         lv_obj_add_state(uiOffSector, LV_STATE_DISABLED);
-        lv_obj_add_state(uiTareSector, LV_STATE_DISABLED);
     } else {
         lv_obj_clear_state(uiOffSector, LV_STATE_DISABLED);
-        lv_obj_clear_state(uiTareSector, LV_STATE_DISABLED);
     }
-    lv_obj_clear_state(uiStartSector, LV_STATE_DISABLED);
+    if (tareDisabled) lv_obj_add_state(uiTareSector, LV_STATE_DISABLED);
+    else lv_obj_clear_state(uiTareSector, LV_STATE_DISABLED);
+    if (startDisabled) lv_obj_add_state(uiStartSector, LV_STATE_DISABLED);
+    else lv_obj_clear_state(uiStartSector, LV_STATE_DISABLED);
 }
 
 static void enterLowPowerSleep() {
@@ -702,7 +744,7 @@ static void enterLowPowerSleep() {
     if (err == ESP_OK) err = gpio_wakeup_enable(knobPin, GPIO_INTR_LOW_LEVEL);
     if (err == ESP_OK) err = esp_sleep_enable_gpio_wakeup();
     if (err != ESP_OK) {
-        Serial.printf("Cannot configure low-power wake: %s\n", esp_err_to_name(err));
+        Serial.printf("Cannot configure low-power wake: %s\r\n", esp_err_to_name(err));
         gpio_wakeup_disable(touchPin);
         gpio_wakeup_disable(knobPin);
         gpio_sleep_sel_dis(touchPin);
@@ -710,7 +752,7 @@ static void enterLowPowerSleep() {
         gIdleTimer.activity(millis());
         return;
     }
-    Serial.printf("Light sleep wake armed: touch GPIO %d=%d, knob GPIO %d=%d (active LOW)\n",
+    Serial.printf("Light sleep wake armed: touch GPIO %d=%d, knob GPIO %d=%d (active LOW)\r\n",
                   PIN_TOUCH_INT, digitalRead(PIN_TOUCH_INT),
                   PIN_ENC_SW, digitalRead(PIN_ENC_SW));
 
@@ -743,7 +785,7 @@ static void enterLowPowerSleep() {
         err = esp_sleep_enable_timer_wakeup(50000);
         if (err == ESP_OK) err = esp_light_sleep_start();
         if (err != ESP_OK) {
-            Serial.printf("Light sleep failed: %s; restarting\n", esp_err_to_name(err));
+            Serial.printf("Light sleep failed: %s; restarting\r\n", esp_err_to_name(err));
             Serial.flush();
             ESP.restart();
         }
@@ -755,7 +797,7 @@ static void enterLowPowerSleep() {
         if (wakeCause == ESP_SLEEP_WAKEUP_GPIO || knobPressed || touched) break;
     }
 
-    Serial.printf("Wake detected: cause=%d, touch=%d, knob=%d\n",
+    Serial.printf("Wake detected: cause=%d, touch=%d, knob=%d\r\n",
                   (int)wakeCause, touched, knobPressed);
     gpio_wakeup_disable(touchPin);
     gpio_wakeup_disable(knobPin);
@@ -811,7 +853,7 @@ void setup() {
     if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
         Serial.println("Wake cause: touch GPIO (EXT0)");
     } else if (wakeCause != ESP_SLEEP_WAKEUP_UNDEFINED) {
-        Serial.printf("Wake cause: %d\n", (int)wakeCause);
+        Serial.printf("Wake cause: %d\r\n", (int)wakeCause);
     }
 
     pinMode(PIN_PWR_LED, OUTPUT); digitalWrite(PIN_PWR_LED, LOW);
@@ -878,7 +920,7 @@ void loop() {
     int touchIntLevel = digitalRead(PIN_TOUCH_INT);
     int knobSwitchLevel = digitalRead(PIN_ENC_SW);
     if (touchIntLevel != lastTouchIntLevel || knobSwitchLevel != lastKnobSwitchLevel) {
-        Serial.printf("Wake inputs: touch GPIO %d=%s, knob GPIO %d=%s\n",
+        Serial.printf("Wake inputs: touch GPIO %d=%s, knob GPIO %d=%s\r\n",
                       PIN_TOUCH_INT, touchIntLevel == LOW ? "LOW" : "HIGH",
                       PIN_ENC_SW, knobSwitchLevel == LOW ? "LOW" : "HIGH");
         lastTouchIntLevel = touchIntLevel;
