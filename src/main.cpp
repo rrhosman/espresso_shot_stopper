@@ -1,7 +1,7 @@
 // Brew-by-weight controller
 //   CrowPanel 1.46" rotary display (ESP32-S3)  +  Bookoo Themis Ultra  +  Bambino Plus
 //
-// Knob  = target weight.   START on screen = run the shot (see shot.h).
+// Knob = target weight. Screen buttons start, power down, and tare the scale.
 // Settings are in config.h.
 
 #define LGFX_USE_V1
@@ -159,6 +159,7 @@ static std::atomic<bool> gSleepRequested(false);
 static std::atomic<bool> gBleStopped(false);
 static IdleTimer gIdleTimer;
 static bool gIgnoreWakeTouch = false;
+static bool gIgnoreWakeKnobUntilRelease = false;
 static uint32_t gWakeGuardStart = 0;
 
 static const gpio_num_t kSleepHeldPins[] = {
@@ -228,7 +229,7 @@ static void bleTask(void*) {
 
     for (;;) {
         if (gSleepRequested.load()) {
-            NimBLEDevice::deinit(false);
+            NimBLEDevice::deinit(true);
             gBleStopped.store(true);
             vTaskDelete(nullptr);
             return;
@@ -286,7 +287,8 @@ static void setBrewButton(bool pressed) {
     } else {
         pinMode(BREW_PIN, INPUT);
     }
-    Serial.printf("[%lu] button %s\n", millis(), pressed ? "DOWN" : "up");
+    Serial.printf("[%lu] Bambino button output %s\n",
+                  millis(), pressed ? "DOWN" : "up");
 }
 
 static void shotScaleCmd(ShotController::ScaleCmd c) {
@@ -376,6 +378,22 @@ static void saveTargetIfIdle() {
 
 static void showMessage(const char* m);
 
+static void startShot(uint32_t now) {
+    if (shot.active()) return;
+    if (!scaleOk()) {
+        showMessage("No scale (hold knob for demo)");
+    } else if (!gDemoMode && !TARE_ON_START && gWeight > START_MAX_WEIGHT_G) {
+        showMessage("Tare the scale first");
+    } else {
+        if (gDemoMode) {
+            gWeight      = 0.0f;
+            gScaleTimer  = 0;
+            gDemoStartMs = now;
+        }
+        shot.start(now);
+    }
+}
+
 static void handleKnobSwitch() {
     static bool     lastPressed = false;
     static uint32_t pressStart  = 0;
@@ -383,6 +401,11 @@ static void handleKnobSwitch() {
 
     bool pressed = (digitalRead(PIN_ENC_SW) == LOW);
     uint32_t now = millis();
+    if (gIgnoreWakeKnobUntilRelease) {
+        if (!pressed) gIgnoreWakeKnobUntilRelease = false;
+        lastPressed = pressed;
+        return;
+    }
     if (pressed) gIdleTimer.activity(now);
 
     if (pressed && !lastPressed) {
@@ -398,20 +421,11 @@ static void handleKnobSwitch() {
             showMessage(gDemoMode ? "Demo scale ON" : "Demo scale OFF");
         }
     } else if (!pressed && lastPressed && !longHandled && (now - pressStart >= 30)) {
-        // Short click on knob switch triggers START / STOP (same as screen button)
+        // Short click on knob switch triggers START / STOP.
         if (shot.active()) {
             shot.stop(now);
-        } else if (!scaleOk()) {
-            showMessage("No scale (hold knob for demo)");
-        } else if (!gDemoMode && !TARE_ON_START && gWeight > START_MAX_WEIGHT_G) {
-            showMessage("Tare the scale first");
         } else {
-            if (gDemoMode) {
-                gWeight      = 0.0f;
-                gScaleTimer  = 0;
-                gDemoStartMs = now;
-            }
-            shot.start(now);
+            startShot(now);
         }
     }
     lastPressed = pressed;
@@ -432,14 +446,19 @@ static void flushCb(lv_disp_drv_t* drv, const lv_area_t* a, lv_color_t* px) {
     lv_disp_flush_ready(drv);
 }
 
-static void touchCb(lv_indev_drv_t*, lv_indev_data_t* data) {
-    // CST816: reg 0x02 = finger count, 0x03..0x06 = X hi/lo, Y hi/lo.
-    // The chip sleeps (and NACKs) when nothing touches it - that just means "released".
-    uint8_t b[5] = {0};
+static bool readTouchPacket(uint8_t* b) {
     Wire.beginTransmission(0x15);
     Wire.write(0x02);
     bool ok = Wire.endTransmission(false) == 0 && Wire.requestFrom(0x15, 5) == 5;
     if (ok) for (int i = 0; i < 5; i++) b[i] = Wire.read();
+    return ok;
+}
+
+static void touchCb(lv_indev_drv_t*, lv_indev_data_t* data) {
+    // CST816: reg 0x02 = finger count, 0x03..0x06 = X hi/lo, Y hi/lo.
+    // The chip sleeps (and NACKs) when nothing touches it - that just means "released".
+    uint8_t b[5] = {0};
+    bool ok = readTouchPacket(b);
 
     bool touched = ok && b[0] > 0;
     if (touched) gIdleTimer.activity(millis());
@@ -458,39 +477,86 @@ static void touchCb(lv_indev_drv_t*, lv_indev_data_t* data) {
 // ============================================================================
 //  Screen
 // ============================================================================
-static lv_obj_t *uiArc, *uiStatus, *uiTimer, *uiWeight, *uiTarget, *uiBtn, *uiBtnLabel;
+static lv_obj_t *uiProgressArc, *uiOffSector, *uiTareSector, *uiStartSector;
+static lv_obj_t *uiStatus, *uiWeight, *uiTimer;
+static lv_obj_t *uiOffLabel, *uiTareLabel, *uiStartLabel;
 static char     uiMsg[32]  = "";
 static uint32_t uiMsgUntil = 0;
+static bool     uiSleepRequested = false;
+
+static void enterLowPowerSleep();
+
+enum UiControlZone { UI_ZONE_OFF, UI_ZONE_TARE, UI_ZONE_START };
+static const int kScreenWidth = 360;
+static const int kButtonHeight = 120;
+static const int kTopButtonWidth = 170;
+static const int kTopButtonGap = 20;
+static const int kBottomButtonY = 240;
 
 static void showMessage(const char* m) {
     strlcpy(uiMsg, m, sizeof(uiMsg));
     uiMsgUntil = millis() + 3000;
 }
 
-static void onButton(lv_event_t*) {
+static void onStartButton(lv_event_t*) {
     uint32_t now = millis();
+    if (shot.active()) shot.stop(now);
+    else startShot(now);
+}
+
+static void onOffButton(lv_event_t*) {
+    if (!shot.active()) uiSleepRequested = true;
+}
+
+static void onTareButton(lv_event_t*) {
     if (shot.active()) {
-        shot.stop(now);
+        showMessage("Stop shot before tare");
     } else if (!scaleOk()) {
         showMessage("No scale (hold knob for demo)");
-    } else if (!gDemoMode && !TARE_ON_START && gWeight > START_MAX_WEIGHT_G) {
-        showMessage("Tare the scale first");
     } else {
         if (gDemoMode) {
-            gWeight      = 0.0f;
-            gScaleTimer  = 0;
-            gDemoStartMs = now;
+            gWeight = 0.0f;
+            showMessage("Scale tared");
+        } else {
+            queueScaleCmd(bookoo::CMD_TARE);
+            showMessage("Taring scale...");
         }
-        shot.start(now);
     }
 }
 
-static lv_obj_t* makeLabel(const lv_font_t* font, lv_color_t color, int y) {
+static lv_obj_t* makeLabel(const lv_font_t* font, lv_color_t color,
+                           int width, int x, int y) {
     lv_obj_t* l = lv_label_create(lv_scr_act());
+    lv_obj_set_width(l, width);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_font(l, font, 0);
     lv_obj_set_style_text_color(l, color, 0);
-    lv_obj_align(l, LV_ALIGN_CENTER, 0, y);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(l, LV_ALIGN_CENTER, x, y);
     return l;
+}
+
+static lv_obj_t* makeButton(UiControlZone zone, lv_event_cb_t callback, lv_color_t color) {
+    lv_obj_t* btn = lv_obj_create(lv_scr_act());
+    lv_obj_remove_style_all(btn);
+    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    if (zone == UI_ZONE_OFF) {
+        lv_obj_set_pos(btn, 0, 0);
+        lv_obj_set_size(btn, kTopButtonWidth, kButtonHeight);
+    } else if (zone == UI_ZONE_TARE) {
+        lv_obj_set_pos(btn, kTopButtonWidth + kTopButtonGap, 0);
+        lv_obj_set_size(btn, kTopButtonWidth, kButtonHeight);
+    } else {
+        lv_obj_set_pos(btn, 0, kBottomButtonY);
+        lv_obj_set_size(btn, kScreenWidth, kButtonHeight);
+    }
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(btn, color, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(btn, 0, 0);
+    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_add_event_cb(btn, callback, LV_EVENT_CLICKED, NULL);
+    return btn;
 }
 
 static void buildUi() {
@@ -498,34 +564,36 @@ static void buildUi() {
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Ring around the edge: weight as a fraction of target
-    uiArc = lv_arc_create(scr);
-    lv_obj_set_size(uiArc, 352, 352);
-    lv_obj_center(uiArc);
-    lv_arc_set_rotation(uiArc, 270);
-    lv_arc_set_bg_angles(uiArc, 0, 360);
-    lv_arc_set_range(uiArc, 0, 1000);
-    lv_arc_set_value(uiArc, 0);
-    lv_obj_remove_style(uiArc, NULL, LV_PART_KNOB);
-    lv_obj_clear_flag(uiArc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_arc_width(uiArc, 10, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(uiArc, 10, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(uiArc, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(uiArc, lv_color_hex(0xE8A33D), LV_PART_INDICATOR);
+    uiOffSector   = makeButton(UI_ZONE_OFF, onOffButton, lv_color_hex(0x78342F));
+    uiTareSector  = makeButton(UI_ZONE_TARE, onTareButton, lv_color_hex(0x285673));
+    uiStartSector = makeButton(UI_ZONE_START, onStartButton, lv_color_hex(0x2E8B57));
 
-    uiStatus = makeLabel(&lv_font_montserrat_18, lv_color_hex(0x9A9A9A), -126);
-    uiTimer  = makeLabel(&lv_font_montserrat_36, lv_color_white(), -82);
-    uiWeight = makeLabel(&lv_font_montserrat_48, lv_color_white(), -26);
-    uiTarget = makeLabel(&lv_font_montserrat_32, lv_color_hex(0xE8A33D), 30);
+    uiProgressArc = lv_arc_create(scr);
+    lv_obj_set_size(uiProgressArc, 352, 352);
+    lv_obj_center(uiProgressArc);
+    lv_arc_set_rotation(uiProgressArc, 270);
+    lv_arc_set_bg_angles(uiProgressArc, 0, 360);
+    lv_arc_set_range(uiProgressArc, 0, 1000);
+    lv_arc_set_value(uiProgressArc, 0);
+    lv_obj_remove_style(uiProgressArc, NULL, LV_PART_KNOB);
+    lv_obj_clear_flag(uiProgressArc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_opa(uiProgressArc, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(uiProgressArc, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(uiProgressArc, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(uiProgressArc, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(uiProgressArc, lv_color_hex(0xE8A33D), LV_PART_INDICATOR);
 
-    uiBtn = lv_btn_create(scr);
-    lv_obj_set_size(uiBtn, 160, 62);
-    lv_obj_align(uiBtn, LV_ALIGN_CENTER, 0, 98);
-    lv_obj_set_style_radius(uiBtn, 31, 0);
-    lv_obj_add_event_cb(uiBtn, onButton, LV_EVENT_CLICKED, NULL);
-    uiBtnLabel = lv_label_create(uiBtn);
-    lv_obj_set_style_text_font(uiBtnLabel, &lv_font_montserrat_28, 0);
-    lv_obj_center(uiBtnLabel);
+    uiStatus = makeLabel(&lv_font_montserrat_14, lv_color_hex(0x9A9A9A), 320, 0, -32);
+    uiWeight = makeLabel(&lv_font_montserrat_48, lv_color_white(), 340, 0, 10);
+    lv_label_set_recolor(uiWeight, true);
+    uiOffLabel = makeLabel(&lv_font_montserrat_20, lv_color_white(), 120, -68, -112);
+    uiTareLabel = makeLabel(&lv_font_montserrat_20, lv_color_white(), 120, 68, -112);
+    uiStartLabel = makeLabel(&lv_font_montserrat_20, lv_color_white(), 160, 0, 86);
+    uiTimer = makeLabel(&lv_font_montserrat_36, lv_color_white(), 160, 0, 125);
+    lv_label_set_text(uiOffLabel, "OFF");
+    lv_label_set_text(uiTareLabel, "TARE");
+    lv_label_set_text(uiStartLabel, "START");
+    lv_label_set_text(uiTimer, "--.-s");
 }
 
 static void updateUi() {
@@ -561,41 +629,77 @@ static void updateUi() {
         }
     }
 
+    const char* actionText = active ? "STOP" : "START";
+    lv_label_set_text(uiStartLabel, actionText);
     if (ok) {
-        lv_label_set_text_fmt(uiTimer, "%lu.%lu s", (unsigned long)(gScaleTimer / 1000),
+        lv_label_set_text_fmt(uiTimer, "%lu.%lus",
+                              (unsigned long)(gScaleTimer / 1000),
                               (unsigned long)((gScaleTimer % 1000) / 100));
-        int dg = (int)lroundf(w * 10);
-        lv_label_set_text_fmt(uiWeight, "%s%d.%d g", dg < 0 ? "-" : "", abs(dg) / 10, abs(dg) % 10);
-        lv_arc_set_value(uiArc, constrain((int)(w / targetG() * 1000), 0, 1000));
+        lv_arc_set_value(uiProgressArc,
+                         constrain((int)(w / targetG() * 1000), 0, 1000));
     } else {
-        lv_label_set_text(uiTimer, "--.- s");
-        lv_label_set_text(uiWeight, "--.- g");
-        lv_arc_set_value(uiArc, 0);
+        lv_label_set_text(uiTimer, "--.-s");
+        lv_arc_set_value(uiProgressArc, 0);
     }
 
-    lv_label_set_text_fmt(uiTarget, "target %d.%d g", (int)(targetDg / 10), (int)(targetDg % 10));
+    if (ok) {
+        int dg = (int)lroundf(w * 10);
+        lv_label_set_text_fmt(uiWeight, "%s%d.%d/#E8A33D %d.%dg#",
+                              dg < 0 ? "-" : "", abs(dg) / 10, abs(dg) % 10,
+                              (int)(targetDg / 10), (int)(targetDg % 10));
+    } else {
+        lv_label_set_text_fmt(uiWeight, "--.-/#E8A33D %d.%dg#",
+                              (int)(targetDg / 10), (int)(targetDg % 10));
+    }
 
-    lv_label_set_text(uiBtnLabel, active ? "STOP" : "START");
-    lv_obj_set_style_bg_color(uiBtn, active ? lv_color_hex(0xC0392B)
-                                   : ok     ? lv_color_hex(0x2E8B57)
-                                            : lv_color_hex(0x444444), 0);
+    lv_color_t offColor = active ? lv_color_hex(0x444444) : lv_color_hex(0x78342F);
+    lv_color_t tareColor = active ? lv_color_hex(0x444444) : lv_color_hex(0x285673);
+    lv_color_t startColor = active ? lv_color_hex(0xC0392B) : lv_color_hex(0x2E8B57);
+    lv_obj_set_style_bg_color(uiOffSector, offColor, 0);
+    lv_obj_set_style_bg_color(uiTareSector, tareColor, 0);
+    lv_obj_set_style_bg_color(uiStartSector, startColor, 0);
+    lv_obj_set_style_text_color(uiOffLabel, active ? lv_color_hex(0x777777) : lv_color_white(), 0);
+    lv_obj_set_style_text_color(uiTareLabel, active ? lv_color_hex(0x777777) : lv_color_white(), 0);
+    if (active) {
+        lv_obj_add_state(uiOffSector, LV_STATE_DISABLED);
+        lv_obj_add_state(uiTareSector, LV_STATE_DISABLED);
+    } else {
+        lv_obj_clear_state(uiOffSector, LV_STATE_DISABLED);
+        lv_obj_clear_state(uiTareSector, LV_STATE_DISABLED);
+    }
+    lv_obj_clear_state(uiStartSector, LV_STATE_DISABLED);
 }
 
-static void enterDeepSleep() {
-    if (digitalRead(PIN_TOUCH_INT) == LOW) {
-        Serial.println("Sleep deferred: touch interrupt is active");
+static void enterLowPowerSleep() {
+    if (digitalRead(PIN_TOUCH_INT) == LOW || digitalRead(PIN_ENC_SW) == LOW) {
+        Serial.println("Sleep deferred: a wake input is active");
         gIdleTimer.activity(millis());
         return;
     }
 
-    esp_err_t err = esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_TOUCH_INT, 0);
-    if (err == ESP_OK) err = rtc_gpio_pullup_en((gpio_num_t)PIN_TOUCH_INT);
-    if (err == ESP_OK) err = rtc_gpio_pulldown_dis((gpio_num_t)PIN_TOUCH_INT);
+    gpio_num_t touchPin = (gpio_num_t)PIN_TOUCH_INT;
+    gpio_num_t knobPin = (gpio_num_t)PIN_ENC_SW;
+    esp_err_t err = gpio_sleep_sel_en(touchPin);
+    if (err == ESP_OK) err = gpio_sleep_set_direction(touchPin, GPIO_MODE_INPUT);
+    if (err == ESP_OK) err = gpio_sleep_set_pull_mode(touchPin, GPIO_PULLUP_ONLY);
+    if (err == ESP_OK) err = gpio_sleep_sel_en(knobPin);
+    if (err == ESP_OK) err = gpio_sleep_set_direction(knobPin, GPIO_MODE_INPUT);
+    if (err == ESP_OK) err = gpio_sleep_set_pull_mode(knobPin, GPIO_PULLUP_ONLY);
+    if (err == ESP_OK) err = gpio_wakeup_enable(touchPin, GPIO_INTR_LOW_LEVEL);
+    if (err == ESP_OK) err = gpio_wakeup_enable(knobPin, GPIO_INTR_LOW_LEVEL);
+    if (err == ESP_OK) err = esp_sleep_enable_gpio_wakeup();
     if (err != ESP_OK) {
-        Serial.printf("Cannot configure touch wake: %s\n", esp_err_to_name(err));
+        Serial.printf("Cannot configure low-power wake: %s\n", esp_err_to_name(err));
+        gpio_wakeup_disable(touchPin);
+        gpio_wakeup_disable(knobPin);
+        gpio_sleep_sel_dis(touchPin);
+        gpio_sleep_sel_dis(knobPin);
         gIdleTimer.activity(millis());
         return;
     }
+    Serial.printf("Light sleep wake armed: touch GPIO %d=%d, knob GPIO %d=%d (active LOW)\n",
+                  PIN_TOUCH_INT, digitalRead(PIN_TOUCH_INT),
+                  PIN_ENC_SW, digitalRead(PIN_ENC_SW));
 
     showMessage("Going to sleep...");
     updateUi();
@@ -616,18 +720,55 @@ static void enterDeepSleep() {
 
     pinMode(BREW_PIN, INPUT);
     digitalWrite(PIN_LCD_BL, LOW);
-    for (gpio_num_t pin : kSleepHeldPins) {
-        err = gpio_hold_en(pin);
+    Serial.println("Entering light sleep; touch or press the knob to wake");
+    Serial.flush();
+
+    bool knobPressed = false;
+    bool touched = false;
+    esp_sleep_wakeup_cause_t wakeCause = ESP_SLEEP_WAKEUP_UNDEFINED;
+    for (;;) {
+        err = esp_sleep_enable_timer_wakeup(50000);
+        if (err == ESP_OK) err = esp_light_sleep_start();
         if (err != ESP_OK) {
-            Serial.printf("Cannot hold GPIO %d for sleep: %s; restarting\n",
-                          (int)pin, esp_err_to_name(err));
+            Serial.printf("Light sleep failed: %s; restarting\n", esp_err_to_name(err));
+            Serial.flush();
             ESP.restart();
         }
+
+        wakeCause = esp_sleep_get_wakeup_cause();
+        knobPressed = digitalRead(knobPin) == LOW;
+        uint8_t touchData[5] = {0};
+        touched = readTouchPacket(touchData) && touchData[0] > 0;
+        if (wakeCause == ESP_SLEEP_WAKEUP_GPIO || knobPressed || touched) break;
     }
-    gpio_deep_sleep_hold_en();
-    Serial.println("Entering deep sleep; touch to wake");
-    Serial.flush();
-    esp_deep_sleep_start();
+
+    Serial.printf("Wake detected: cause=%d, touch=%d, knob=%d\n",
+                  (int)wakeCause, touched, knobPressed);
+    gpio_wakeup_disable(touchPin);
+    gpio_wakeup_disable(knobPin);
+    gpio_sleep_sel_dis(touchPin);
+    gpio_sleep_sel_dis(knobPin);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+
+    digitalWrite(PIN_LCD_BL, HIGH);
+    gIgnoreWakeTouch = true;
+    gWakeGuardStart = millis();
+    gIgnoreWakeKnobUntilRelease = knobPressed;
+    gConnected = false;
+    gScaleFound = false;
+    gLastFrameMs = 0;
+    gSleepRequested.store(false);
+    gBleStopped.store(false);
+    xQueueReset(gCmdQueue);
+    if (xTaskCreatePinnedToCore(bleTask, "ble", 8192, NULL, 2, NULL, 0) != pdPASS) {
+        Serial.println("Cannot restart BLE task after wake; restarting");
+        ESP.restart();
+    }
+    gIdleTimer.activity(millis());
+    showMessage("Awake");
+    updateUi();
+    lv_timer_handler();
 }
 
 // ============================================================================
@@ -645,13 +786,20 @@ void setup() {
         ESP_ERROR_CHECK(gpio_hold_dis(pin));
     }
 
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+    if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
         gIgnoreWakeTouch = true;
         gWakeGuardStart = millis();
+        gIgnoreWakeKnobUntilRelease = true;
         ESP_ERROR_CHECK(rtc_gpio_deinit((gpio_num_t)PIN_TOUCH_INT));
     }
 
     Serial.begin(115200);
+    if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
+        Serial.println("Wake cause: touch GPIO (EXT0)");
+    } else if (wakeCause != ESP_SLEEP_WAKEUP_UNDEFINED) {
+        Serial.printf("Wake cause: %d\n", (int)wakeCause);
+    }
 
     pinMode(PIN_PWR_LED, OUTPUT); digitalWrite(PIN_PWR_LED, LOW);
     pinMode(PIN_PWR_1, OUTPUT);   digitalWrite(PIN_PWR_1, HIGH);
@@ -712,6 +860,18 @@ void setup() {
 }
 
 void loop() {
+    static int lastTouchIntLevel = -1;
+    static int lastKnobSwitchLevel = -1;
+    int touchIntLevel = digitalRead(PIN_TOUCH_INT);
+    int knobSwitchLevel = digitalRead(PIN_ENC_SW);
+    if (touchIntLevel != lastTouchIntLevel || knobSwitchLevel != lastKnobSwitchLevel) {
+        Serial.printf("Wake inputs: touch GPIO %d=%s, knob GPIO %d=%s\n",
+                      PIN_TOUCH_INT, touchIntLevel == LOW ? "LOW" : "HIGH",
+                      PIN_ENC_SW, knobSwitchLevel == LOW ? "LOW" : "HIGH");
+        lastTouchIntLevel = touchIntLevel;
+        lastKnobSwitchLevel = knobSwitchLevel;
+    }
+
     updateDemoScale();
     // Shot timing first, so screen drawing can never delay a button edge by more than one frame.
     shot.tick(millis(), gWeight, scaleOk(), targetG());
@@ -732,6 +892,10 @@ void loop() {
         updateUi();
     }
     lv_timer_handler();
-    if (gIdleTimer.expired(millis(), SLEEP_IDLE_MS, shot.active())) enterDeepSleep();
+    if (uiSleepRequested && !shot.active() && digitalRead(PIN_TOUCH_INT) != LOW) {
+        uiSleepRequested = false;
+        enterLowPowerSleep();
+    }
+    if (gIdleTimer.expired(millis(), SLEEP_IDLE_MS, shot.active())) enterLowPowerSleep();
     delay(2);
 }
