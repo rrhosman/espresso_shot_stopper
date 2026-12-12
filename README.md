@@ -10,18 +10,22 @@ CrowPanel 1.46" rotary display + Bookoo Themis Ultra + Bambino Plus.
    - the Bambino button is pressed and held for 10 s, then released
    - the scale's timer is reset and started at the moment of the press
 4. When the scale reads the target weight, the button is pressed for 250 ms and the scale's timer is stopped.
+   Short-press the rotary knob to stop a shot early.
 
-Tap **STOP** at any time to end the shot early. The shot is also stopped automatically
-if the scale disconnects or after 90 s.
+While idle, **START** begins a shot, **TARE** tares the connected scale, and **OFF**
+puts the device into low-power sleep. During a shot, **START** changes to **STOP**;
+**OFF** and **TARE** are disabled. The shot also stops automatically if the scale
+disconnects or after 90 s.
 
-After five minutes without touch or knob activity, the device enters deep sleep.
+After five minutes without touch or knob activity, the device enters light sleep.
 It never sleeps during a software-controlled shot; manual machine-button presses
-are not detected. Touching the screen should wake it; that first touch does not
-start a shot. Deep sleep restarts the firmware and the scale reconnects.
-Touch wake relies on the touch controller remaining powered and its interrupt being
-connected to GPIO13, so verify it on your board revision. If touch does not wake
-the board, reset or power-cycle it. The knob switch on GPIO41 cannot wake ESP32-S3
-from deep sleep without additional wiring.
+are not detected. Touching the screen or pressing the rotary knob should wake it;
+the wake action is ignored so it does not start a shot. Light sleep keeps the
+touch controller powered, uses active-low GPIO wake on GPIO13 (touch) and GPIO41
+(knob switch), and polls the touch controller every 50 ms as a fallback. BLE
+disconnects during sleep and reconnects after wake. The serial log reports the
+wake input levels and detected wake cause. The knob's rotation is not a wake
+source.
 
 ## Requirements & Prerequisites
 
@@ -142,7 +146,7 @@ If the build can't find `Panel_ST77961`, use the LovyanGFX copy from Elecrow's r
 
 | Define | Default | Meaning |
 |---|---|---|
-| `SLEEP_IDLE_MS` | 300000 | deep-sleep timeout after user activity, in milliseconds |
+| `SLEEP_IDLE_MS` | 300000 | low-power sleep timeout after user activity, in milliseconds |
 | `TARE_ON_START` | 0 | 1 = display tares the scale when START is tapped |
 | `START_HOLD_MS` | 10000 | length of the start press |
 | `STOP_PRESS_MS` | 250 | length of the stop press |
