@@ -167,6 +167,11 @@ static const gpio_num_t kSleepHeldPins[] = {
     (gpio_num_t)PIN_TOUCH_RST, (gpio_num_t)PIN_LCD_BL
 };
 
+// HWCDC::flush() (USB serial) loops until the PC has read every byte, with no
+// timeout: with no serial monitor reading, it froze the device for good. This
+// was the "stuck asleep" bug. Give the bytes a moment to go out instead.
+static void serialDrain() { delay(50); }
+
 static void queueScaleCmd(uint8_t cmd, uint8_t v1 = 0, uint8_t v2 = 0) {
     bookoo::Frame f = bookoo::makeCmd(cmd, v1, v2);
     xQueueSend(gCmdQueue, &f, 0);
@@ -230,6 +235,12 @@ static void bleTask(void*) {
     for (;;) {
         if (gSleepRequested.load()) {
             Serial.println("BLE task stopping for sleep");
+            // Deinit right after a scan crashed (InstrFetchProhibited): the
+            // scan-complete event was still being handled. Stop, then let it settle.
+            scan->stop();
+            while (scan->isScanning()) vTaskDelay(pdMS_TO_TICKS(10));
+            scan->clearResults();
+            vTaskDelay(pdMS_TO_TICKS(200));
             NimBLEDevice::deinit(true);
             gBleStopped.store(true);
             vTaskDelete(nullptr);
@@ -745,7 +756,7 @@ static void enterLowPowerSleep() {
     pinMode(BREW_PIN, INPUT);
     digitalWrite(PIN_LCD_BL, LOW);
     Serial.println("Entering light sleep; touch or press the knob to wake");
-    Serial.flush();
+    serialDrain();
 
     bool knobPressed = false;
     bool touched = false;
@@ -755,7 +766,7 @@ static void enterLowPowerSleep() {
         if (err == ESP_OK) err = esp_light_sleep_start();
         if (err != ESP_OK) {
             Serial.printf("Light sleep failed: %s; restarting\r\n", esp_err_to_name(err));
-            Serial.flush();
+            serialDrain();
             ESP.restart();
         }
 
@@ -855,12 +866,16 @@ static void enterDeepSleep(bool turnScaleOff) {
     if (err == ESP_OK) err = rtc_gpio_pulldown_dis(wakePin);
     if (err != ESP_OK) {
         Serial.printf("Cannot configure touch wake: %s; restarting\r\n", esp_err_to_name(err));
-        Serial.flush();
+        serialDrain();
         ESP.restart();
     }
+#if SLEEP_TEST_TIMER_S
+    esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_TEST_TIMER_S * 1000000ULL);
+    Serial.printf("Test timer wake armed: %d s\r\n", SLEEP_TEST_TIMER_S);
+#endif
 
     Serial.printf("Entering deep sleep; touch the screen to wake (GPIO %d)\r\n", PIN_TOUCH_INT);
-    Serial.flush();
+    serialDrain();
     esp_deep_sleep_start();
 }
 
@@ -899,8 +914,13 @@ void setup() {
     }
 
     Serial.begin(115200);
+    Serial.setTxTimeoutMs(10);   // without a PC reading, drop log output instead of stalling
+    Serial.printf("Boot: reset reason %d (1=power-on, 3=software, 4=panic, 8=deep-sleep wake)\r\n",
+                  (int)esp_reset_reason());
     if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
         Serial.println("Wake cause: touch GPIO (EXT0)");
+    } else if (wakeCause == ESP_SLEEP_WAKEUP_TIMER) {
+        Serial.println("Wake cause: test timer (touch did NOT wake it)");
     } else if (wakeCause != ESP_SLEEP_WAKEUP_UNDEFINED) {
         Serial.printf("Wake cause: %d\r\n", (int)wakeCause);
     }

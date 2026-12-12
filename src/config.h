@@ -29,6 +29,9 @@
 //     (Themis Ultra firmware V4.0.0+; the scale ignores it while charging).
 //     The 5-minute idle sleep never turns the scale off.
 #define SCALE_OFF_WITH_DISPLAY 1
+// Testing aid: also wake from deep sleep after this many seconds (0 = off).
+// The serial log then says whether a touch or the timer woke it.
+#define SLEEP_TEST_TIMER_S    0
 
 // ---- Scale -----------------------------------------------------------------
 // 0 = user tares the scale by hand (default). 1 = display sends "tare + start timer".
