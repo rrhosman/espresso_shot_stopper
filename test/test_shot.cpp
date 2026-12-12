@@ -9,6 +9,7 @@
 #include "flow.h"
 #include "idle_timer.h"
 #include "learner.h"
+#include "lag_profiles.h"
 #include "shot.h"
 
 static std::vector<std::string> ev;
@@ -103,6 +104,20 @@ int main() {
     { OvershootLearner L(lc, 0.5f); L.begin(0, 30.0f, 0.5f, 36.0f);
       for (uint32_t t = 0; t <= 10000; t += 50) if (L.update(t, 40.0f)) break;       // 10 g / 0.5 = 20 s
       assert(L.shotLag() == 2.0f && L.lag() <= 2.0f); }
+
+    // --- single / double lag profiles
+    { LagProfiles P(0.5f, 25.0f);
+      assert(P.sizeFor(18.0f) == LagProfiles::SINGLE && P.sizeFor(25.0f) == LagProfiles::DOUBLE);
+      assert(P.lagFor(LagProfiles::SINGLE) == 0.5f && P.lagFor(LagProfiles::DOUBLE) == 0.5f);
+      P.set(LagProfiles::DOUBLE, 0.9f);                       // only doubles learned so far
+      assert(P.lagFor(LagProfiles::SINGLE) == 0.9f);          // single borrows it
+      P.set(LagProfiles::SINGLE, 0.6f);
+      assert(P.lagFor(LagProfiles::SINGLE) == 0.6f && P.lagFor(LagProfiles::DOUBLE) == 0.9f);
+      P.forgetAll();
+      assert(P.lagFor(LagProfiles::DOUBLE) == 0.5f && !P.learned(LagProfiles::SINGLE)); }
+    // the shot reports the target it stopped against
+    { ShotController s(cfg, btn, sc); s.start(0);
+      s.tick(20000, 40.0f, true, 36.0f); assert(s.targetAtStop() == 36.0f); }
 
     // --- protocol
     auto f = bookoo::makeCmd(bookoo::CMD_TIMER_START); assert(f.b[5] == 0x0D);

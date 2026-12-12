@@ -6,7 +6,8 @@
 // ---- Bambino Plus button output --------------------------------------------
 // GPIO that "presses" the Bambino button (through an optocoupler / relay -
 // never wire the ESP32 pin straight onto the Bambino's control board).
-// Input (high impedance) when released; output HIGH when pressed.
+// Input with pull-down when released (keeps the optocoupler's LED off while
+// idle and asleep); output HIGH when pressed.
 // Check the GPIO connection against the schematic for your board revision.
 #define BREW_PIN               4
 
@@ -23,11 +24,14 @@
 // Coffee keeps landing for a moment after the stop (BLE delay, button, valve,
 // drips). The shot stops when weight + flow x lag reaches the target, and the
 // lag is re-learned after every shot that reached its target (saved in flash).
-// Hold the knob 3 s while idle to reset the learned lag to LAG_DEFAULT_S.
+// Hold the knob 3 s while idle to reset both learned lags (single and double).
 #define PREDICTIVE_STOP       1       // 0 = stop when the weight reaches the target (still measures)
 #define LAG_DEFAULT_S         0.5f    // starting guess, seconds
 #define LAG_MAX_S             2.0f    // learned lag is kept within 0..this
 #define LAG_LEARN_RATE        0.3f    // 0..1: how much each shot moves the estimate
+// Singles and doubles each learn their own lag. A target below this is a
+// single, anything else a double (the idle screen says which).
+#define SINGLE_MAX_TARGET_G   25.0f
 
 // ---- Sleep -----------------------------------------------------------------
 // 1 = deep sleep: lowest power; only touching the screen wakes it (the knob's

@@ -22,6 +22,7 @@
 #include "flow.h"
 #include "idle_timer.h"
 #include "learner.h"
+#include "lag_profiles.h"
 #include "shot.h"
 
 // ============================================================================
@@ -296,7 +297,7 @@ static void setBrewButton(bool pressed) {
         digitalWrite(BREW_PIN, HIGH);
         pinMode(BREW_PIN, OUTPUT);
     } else {
-        pinMode(BREW_PIN, INPUT);
+        pinMode(BREW_PIN, INPUT_PULLDOWN);
     }
     Serial.printf("[%lu] Bambino button output %s\r\n",
                   millis(), pressed ? "DOWN" : "up");
@@ -392,11 +393,37 @@ static const LearnerConfig kLearnCfg = {
     3.0f,              // weight this far below the stop weight = cup lifted
 };
 static OvershootLearner learner(kLearnCfg, LAG_DEFAULT_S);
+static LagProfiles gLags(LAG_DEFAULT_S, SINGLE_MAX_TARGET_G);
+static LagProfiles::Size gShotSize = LagProfiles::DOUBLE;   // size of the current/last shot
 
-static void setLearnedLag(float s, bool save) {
-    learner.setLag(s);
+static const char* lagKey(LagProfiles::Size s)  { return s == LagProfiles::SINGLE ? "lag1" : "lag2"; }
+static const char* sizeName(LagProfiles::Size s) { return s == LagProfiles::SINGLE ? "single" : "double"; }
+
+// Pick the lag for a shot of this size and hand it to the learner and the shot.
+static void useLagFor(LagProfiles::Size s) {
+    gShotSize = s;
+    learner.setLag(gLags.lagFor(s));
     shot.setLagSeconds(PREDICTIVE_STOP ? learner.lag() : 0.0f);
-    if (save) prefs.putFloat("lag", learner.lag());
+}
+
+static void loadLags() {
+    // Firmware before single/double profiles kept one value under "lag".
+    if (prefs.isKey("lag") && !prefs.isKey("lag1") && !prefs.isKey("lag2")) {
+        prefs.putFloat("lag2", prefs.getFloat("lag", LAG_DEFAULT_S));
+        prefs.remove("lag");
+    }
+    for (LagProfiles::Size s : {LagProfiles::SINGLE, LagProfiles::DOUBLE}) {
+        if (prefs.isKey(lagKey(s))) {
+            learner.setLag(prefs.getFloat(lagKey(s), LAG_DEFAULT_S));   // clamps
+            gLags.set(s, learner.lag());
+        }
+    }
+}
+
+static void resetLags() {
+    gLags.forgetAll();
+    prefs.remove("lag1");
+    prefs.remove("lag2");
 }
 
 // Feed each new weight frame from the scale into the flow estimator.
@@ -416,7 +443,7 @@ static void updateLearning(uint32_t now) {
     bool active = shot.active();
     if (active && !wasActive) learner.cancel();
     if (!active && wasActive && shot.lastReason() == ShotController::TARGET_REACHED) {
-        learner.begin(now, shot.stopWeight(), shot.stopFlow(), targetG());
+        learner.begin(now, shot.stopWeight(), shot.stopFlow(), shot.targetAtStop());
     }
     wasActive = active;
 
@@ -428,14 +455,15 @@ static void updateLearning(uint32_t now) {
         Serial.println("Shot result: cup lifted before it settled - not learned");
         return;
     }
-    Serial.printf("Shot result: target %.1f g, stop decided at %.1f g @ %.2f g/s, "
+    Serial.printf("Shot result (%s): target %.1f g, stop decided at %.1f g @ %.2f g/s, "
                   "final %.1f g (%+.1f g)\r\n",
-                  targetG(), learner.stopWeight(), learner.stopFlow(),
-                  learner.finalWeight(), learner.error());
+                  sizeName(gShotSize), shot.targetAtStop(), learner.stopWeight(),
+                  learner.stopFlow(), learner.finalWeight(), learner.error());
     if (learner.outcome() == OvershootLearner::LEARNED) {
-        setLearnedLag(learner.lag(), true);
-        Serial.printf("  this shot's lag %.2f s -> learned lag %.2f s\r\n",
-                      learner.shotLag(), learner.lag());
+        gLags.set(gShotSize, learner.lag());
+        prefs.putFloat(lagKey(gShotSize), learner.lag());
+        Serial.printf("  this shot's lag %.2f s -> learned %s lag %.2f s\r\n",
+                      learner.shotLag(), sizeName(gShotSize), learner.lag());
     } else {
         Serial.println("  flow too low or result inconsistent - not learned");
     }
@@ -456,6 +484,10 @@ static void startShot(uint32_t now) {
         Serial.printf("START refused: weight %.1f g is outside +/-%.1f g\r\n",
                       w, (float)START_MAX_WEIGHT_G);
     } else {
+        LagProfiles::Size size = gLags.sizeFor(targetG());
+        useLagFor(size);
+        Serial.printf("START: %s shot, stop lag %.2f s%s\r\n", sizeName(size), learner.lag(),
+                      gLags.learned(size) ? "" : " (not learned yet for this size)");
         shot.start(now);
     }
 }
@@ -481,11 +513,11 @@ static void handleKnobSwitch() {
         pressStart  = now;
         longHandled = false;
     } else if (pressed && !longHandled && !shot.active() && (now - pressStart >= 3000)) {
-        // Hold 3 s while idle: forget the learned stop lag.
+        // Hold 3 s while idle: forget the learned stop lags (single and double).
         longHandled = true;
-        setLearnedLag(LAG_DEFAULT_S, true);
+        resetLags();
         showMessage("Stop lag reset");
-        Serial.printf("Learned stop lag reset to %.2f s\r\n", learner.lag());
+        Serial.printf("Learned stop lags reset to %.2f s\r\n", (float)LAG_DEFAULT_S);
     } else if (!pressed && lastPressed && !longHandled && (now - pressStart >= 30)) {
         // Short click on knob switch triggers START / STOP.
         if (shot.active()) {
@@ -743,7 +775,11 @@ static void updateUi() {
             case ShotController::USER_STOP:      status = "Stopped"; break;
             case ShotController::TIMEOUT:        status = "Stopped: time limit"; break;
             case ShotController::SCALE_LOST:     status = "Stopped: scale lost"; break;
-            default: snprintf(buf, sizeof(buf), "Scale ready  %d%%", gBattery); break;
+            default:
+                snprintf(buf, sizeof(buf), "%s ready  %d%%",
+                         gLags.sizeFor(targetG()) == LagProfiles::SINGLE ? "Single" : "Double",
+                         gBattery);
+                break;
             }
         }
     }
@@ -834,7 +870,7 @@ static void enterLowPowerSleep() {
         ESP.restart();
     }
 
-    pinMode(BREW_PIN, INPUT);
+    pinMode(BREW_PIN, INPUT_PULLDOWN);
     digitalWrite(PIN_LCD_BL, LOW);
     Serial.println("Entering light sleep; touch or press the knob to wake");
     serialDrain();
@@ -927,7 +963,7 @@ static void enterDeepSleep(bool turnScaleOff) {
     // Display off. The power rails stay on (held below) so the touch
     // controller keeps scanning and can pull INT low to wake us.
     gfx.sleep();
-    pinMode(BREW_PIN, INPUT);
+    pinMode(BREW_PIN, INPUT_PULLDOWN);
     digitalWrite(PIN_LCD_BL, LOW);
     digitalWrite(PIN_PWR_1, HIGH);
     digitalWrite(PIN_PWR_2, HIGH);
@@ -976,7 +1012,7 @@ static void enterSleep(bool fromOffButton) {
 // ============================================================================
 void setup() {
     // Release the button before initializing the rest of the application.
-    pinMode(BREW_PIN, INPUT);
+    pinMode(BREW_PIN, INPUT_PULLDOWN);
     pinMode(PIN_PWR_1, OUTPUT); digitalWrite(PIN_PWR_1, HIGH);
     pinMode(PIN_PWR_2, OUTPUT); digitalWrite(PIN_PWR_2, HIGH);
     pinMode(PIN_TOUCH_RST, OUTPUT); digitalWrite(PIN_TOUCH_RST, HIGH);
@@ -1038,9 +1074,11 @@ void setup() {
     prefs.begin("brew", false);
     targetDg = constrain(prefs.getInt("target", targetDg),
                          (int32_t)(TARGET_MIN_G * 10), (int32_t)(TARGET_MAX_G * 10));
-    setLearnedLag(prefs.getFloat("lag", LAG_DEFAULT_S), false);
-    Serial.printf("Learned stop lag: %.2f s (predictive stop %s)\r\n",
-                  learner.lag(), PREDICTIVE_STOP ? "on" : "off");
+    loadLags();
+    Serial.printf("Stop lag: single %.2f s%s, double %.2f s%s (predictive stop %s)\r\n",
+                  gLags.lagFor(LagProfiles::SINGLE), gLags.learned(LagProfiles::SINGLE) ? "" : " (default)",
+                  gLags.lagFor(LagProfiles::DOUBLE), gLags.learned(LagProfiles::DOUBLE) ? "" : " (default)",
+                  PREDICTIVE_STOP ? "on" : "off");
 
     // LVGL
     lv_init();

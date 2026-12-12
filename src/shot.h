@@ -42,6 +42,7 @@ public:
     // Weight and flow at the moment the controller decided to stop.
     float stopWeight() const { return _stopWeight; }
     float stopFlow()   const { return _stopFlow; }
+    float targetAtStop() const { return _targetAtStop; }
 
     bool start(uint32_t now) {
         if (_state != IDLE) return false;
@@ -94,6 +95,7 @@ private:
         float flow = flowGs < 0 ? 0 : (flowGs > MAX_FLOW_GS ? MAX_FLOW_GS : flowGs);
         _stopWeight = grams;
         _stopFlow   = flow;
+        _targetAtStop = targetG;
         if (!scaleOk)                         { end(now, SCALE_LOST);     return true; }
         if (elapsed >= _cfg.maxShotMs)        { end(now, TIMEOUT);        return true; }
         if (elapsed >= GRACE_MS && grams + flow * _lagS >= targetG - _cfg.stopOffsetG)
@@ -127,5 +129,5 @@ private:
     State      _state  = IDLE;
     Reason     _reason = NONE;
     uint32_t   _t0 = 0, _shotStart = 0;
-    float      _lagS = 0, _stopWeight = 0, _stopFlow = 0;
+    float      _lagS = 0, _stopWeight = 0, _stopFlow = 0, _targetAtStop = 0;
 };

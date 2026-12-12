@@ -25,11 +25,16 @@ e.g. **"Done +0.4 g"**. It then updates the lag:
 `lag = overshoot / flow at the stop`, blended 30 % into the previous value.
 It gets close within 3 to 5 shots and keeps adapting to grind or dose changes.
 
-Only one number is stored (in flash, like the target weight), so nothing grows
+Singles and doubles each learn their own lag, picked from the target weight:
+below `SINGLE_MAX_TARGET_G` (25 g) is a single, anything else a double. The idle
+screen shows which one the next shot will use ("Single ready" / "Double ready").
+A size that has not been learned yet starts from the other size's lag.
+
+Only two numbers are stored (in flash, like the target weight), so nothing grows
 over time. Shots that were stopped by hand, timed out, lost the scale, or had
 the cup lifted before settling are not learned from. Hold the knob for 3 s
-while idle to reset the lag to its default. The serial log prints each shot's
-stop weight, flow, final weight and learned lag.
+while idle to reset both lags to the default. The serial log prints each shot's
+size, stop weight, flow, final weight and learned lag.
 
 While idle, **START** begins a shot, **TARE** tares the connected scale, and **OFF**
 powers off the scale (`SCALE_OFF_WITH_DISPLAY`) and puts the display to sleep.
@@ -184,6 +189,7 @@ If the build can't find `Panel_ST77961`, use the LovyanGFX copy from Elecrow's r
 | `LAG_DEFAULT_S` | 0.5 | starting guess for the stop lag, in seconds |
 | `LAG_MAX_S` | 2.0 | the learned lag is kept within 0 to this |
 | `LAG_LEARN_RATE` | 0.3 | how much each shot moves the learned lag (0 to 1) |
+| `SINGLE_MAX_TARGET_G` | 25.0 | targets below this use the single-shot lag, the rest the double |
 | `START_MAX_WEIGHT_G` | 5.0 | START is refused above this ("Tare the scale first") |
 | `MAX_SHOT_MS` | 90000 | hard time limit |
 | `ENC_EDGES_PER_CLICK` | 2 | encoder edges per knob click; change if one click moves two steps or none |
