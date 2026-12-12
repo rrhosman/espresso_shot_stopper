@@ -536,7 +536,14 @@ static lv_obj_t* makeLabel(const lv_font_t* font, lv_color_t color,
     return l;
 }
 
-static lv_obj_t* makeButton(UiControlZone zone, lv_event_cb_t callback, lv_color_t color) {
+static void setButtonPalette(lv_obj_t* btn, uint32_t top, uint32_t bottom, uint32_t edge) {
+    lv_obj_set_style_bg_color(btn, lv_color_hex(top), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_color(btn, lv_color_hex(bottom), LV_PART_MAIN);
+    lv_obj_set_style_bg_grad_dir(btn, LV_GRAD_DIR_VER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(btn, lv_color_hex(edge), LV_PART_MAIN);
+}
+
+static lv_obj_t* makeButton(UiControlZone zone, lv_event_cb_t callback) {
     lv_obj_t* btn = lv_obj_create(lv_scr_act());
     lv_obj_remove_style_all(btn);
     lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
@@ -551,22 +558,23 @@ static lv_obj_t* makeButton(UiControlZone zone, lv_event_cb_t callback, lv_color
         lv_obj_set_size(btn, kScreenWidth, kButtonHeight);
     }
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(btn, color, 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_80, LV_STATE_PRESSED);
     lv_obj_set_style_radius(btn, 0, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
     lv_obj_add_event_cb(btn, callback, LV_EVENT_CLICKED, NULL);
     return btn;
 }
 
 static void buildUi() {
     lv_obj_t* scr = lv_scr_act();
-    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x111619), 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    uiOffSector   = makeButton(UI_ZONE_OFF, onOffButton, lv_color_hex(0x78342F));
-    uiTareSector  = makeButton(UI_ZONE_TARE, onTareButton, lv_color_hex(0x285673));
-    uiStartSector = makeButton(UI_ZONE_START, onStartButton, lv_color_hex(0x2E8B57));
+    uiOffSector   = makeButton(UI_ZONE_OFF, onOffButton);
+    uiTareSector  = makeButton(UI_ZONE_TARE, onTareButton);
+    uiStartSector = makeButton(UI_ZONE_START, onStartButton);
 
     uiProgressArc = lv_arc_create(scr);
     lv_obj_set_size(uiProgressArc, 352, 352);
@@ -580,16 +588,16 @@ static void buildUi() {
     lv_obj_set_style_bg_opa(uiProgressArc, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_arc_width(uiProgressArc, 10, LV_PART_MAIN);
     lv_obj_set_style_arc_width(uiProgressArc, 10, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(uiProgressArc, lv_color_hex(0x2A2A2A), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(uiProgressArc, lv_color_hex(0xE8A33D), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(uiProgressArc, lv_color_hex(0x45413B), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(uiProgressArc, lv_color_hex(0xD6A45F), LV_PART_INDICATOR);
 
-    uiStatus = makeLabel(&lv_font_montserrat_14, lv_color_hex(0x9A9A9A), 320, 0, -32);
-    uiWeight = makeLabel(&lv_font_montserrat_48, lv_color_white(), 340, 0, 10);
+    uiStatus = makeLabel(&lv_font_montserrat_14, lv_color_hex(0xB7B9B3), 320, 0, -32);
+    uiWeight = makeLabel(&lv_font_montserrat_48, lv_color_hex(0xF5F0E7), 340, 0, 10);
     lv_label_set_recolor(uiWeight, true);
-    uiOffLabel = makeLabel(&lv_font_montserrat_20, lv_color_white(), 120, -68, -112);
-    uiTareLabel = makeLabel(&lv_font_montserrat_20, lv_color_white(), 120, 68, -112);
-    uiStartLabel = makeLabel(&lv_font_montserrat_20, lv_color_white(), 160, 0, 86);
-    uiTimer = makeLabel(&lv_font_montserrat_36, lv_color_white(), 160, 0, 125);
+    uiOffLabel = makeLabel(&lv_font_montserrat_20, lv_color_hex(0xF5F0E7), 120, -68, -112);
+    uiTareLabel = makeLabel(&lv_font_montserrat_20, lv_color_hex(0xF5F0E7), 120, 68, -112);
+    uiStartLabel = makeLabel(&lv_font_montserrat_20, lv_color_hex(0xF5F0E7), 160, 0, 86);
+    uiTimer = makeLabel(&lv_font_montserrat_36, lv_color_hex(0xF5F0E7), 160, 0, 125);
     lv_label_set_text(uiOffLabel, "OFF");
     lv_label_set_text(uiTareLabel, "TARE");
     lv_label_set_text(uiStartLabel, "START");
@@ -644,22 +652,27 @@ static void updateUi() {
 
     if (ok) {
         int dg = (int)lroundf(w * 10);
-        lv_label_set_text_fmt(uiWeight, "%s%d.%d/#E8A33D %d.%dg#",
+        lv_label_set_text_fmt(uiWeight, "%s%d.%d/#D6A45F %d.%dg#",
                               dg < 0 ? "-" : "", abs(dg) / 10, abs(dg) % 10,
                               (int)(targetDg / 10), (int)(targetDg % 10));
     } else {
-        lv_label_set_text_fmt(uiWeight, "--.-/#E8A33D %d.%dg#",
+        lv_label_set_text_fmt(uiWeight, "--.-/#D6A45F %d.%dg#",
                               (int)(targetDg / 10), (int)(targetDg % 10));
     }
 
-    lv_color_t offColor = active ? lv_color_hex(0x444444) : lv_color_hex(0x78342F);
-    lv_color_t tareColor = active ? lv_color_hex(0x444444) : lv_color_hex(0x285673);
-    lv_color_t startColor = active ? lv_color_hex(0xC0392B) : lv_color_hex(0x2E8B57);
-    lv_obj_set_style_bg_color(uiOffSector, offColor, 0);
-    lv_obj_set_style_bg_color(uiTareSector, tareColor, 0);
-    lv_obj_set_style_bg_color(uiStartSector, startColor, 0);
-    lv_obj_set_style_text_color(uiOffLabel, active ? lv_color_hex(0x777777) : lv_color_white(), 0);
-    lv_obj_set_style_text_color(uiTareLabel, active ? lv_color_hex(0x777777) : lv_color_white(), 0);
+    if (active) {
+        setButtonPalette(uiOffSector, 0x484844, 0x333532, 0x5D605C);
+        setButtonPalette(uiTareSector, 0x484844, 0x333532, 0x5D605C);
+        setButtonPalette(uiStartSector, 0xA94F40, 0x793A31, 0xD17E6D);
+    } else {
+        setButtonPalette(uiOffSector, 0x965A4B, 0x704035, 0xC08A75);
+        setButtonPalette(uiTareSector, 0x526E70, 0x354F51, 0x819B96);
+        setButtonPalette(uiStartSector, 0x4C805C, 0x2D5E40, 0x89A58A);
+    }
+    lv_obj_set_style_text_color(uiOffLabel,
+                                active ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
+    lv_obj_set_style_text_color(uiTareLabel,
+                                active ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
     if (active) {
         lv_obj_add_state(uiOffSector, LV_STATE_DISABLED);
         lv_obj_add_state(uiTareSector, LV_STATE_DISABLED);
