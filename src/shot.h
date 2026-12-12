@@ -5,6 +5,9 @@
 //         -> after holdMs: button UP               (shot is running)
 //         -> target weight reached: button DOWN, scale timer stops
 //         -> after stopPressMs: button UP          (done)
+//
+// "Reached" is predictive: weight + flow x lag >= target, so the coffee still
+// on its way (lag = learned stop delay, see learner.h) lands on the target.
 #pragma once
 #include <stdint.h>
 
@@ -33,6 +36,13 @@ public:
     Reason lastReason() const { return _reason; }
     bool   active()     const { return _state != IDLE; }
 
+    // Seconds of flow to stop ahead of the target. 0 = stop when the weight reaches it.
+    void  setLagSeconds(float s) { _lagS = s > 0 ? s : 0; }
+    float lagSeconds() const { return _lagS; }
+    // Weight and flow at the moment the controller decided to stop.
+    float stopWeight() const { return _stopWeight; }
+    float stopFlow()   const { return _stopFlow; }
+
     bool start(uint32_t now) {
         if (_state != IDLE) return false;
         _reason = NONE;
@@ -51,17 +61,17 @@ public:
     // User pressed STOP.
     void stop(uint32_t now) { end(now, USER_STOP); }
 
-    // Call often. scaleOk = connected and sending fresh weight.
-    void tick(uint32_t now, float grams, bool scaleOk, float targetG) {
+    // Call often. scaleOk = connected and sending fresh weight. flowGs = current flow (g/s).
+    void tick(uint32_t now, float grams, bool scaleOk, float targetG, float flowGs = 0.0f) {
         switch (_state) {
         case IDLE:
             break;
         case HOLDING:
-            if (checkEnd(now, grams, scaleOk, targetG)) break;
+            if (checkEnd(now, grams, scaleOk, targetG, flowGs)) break;
             if (now - _t0 >= _cfg.holdMs) { _button(false); _state = BREWING; }
             break;
         case BREWING:
-            checkEnd(now, grams, scaleOk, targetG);
+            checkEnd(now, grams, scaleOk, targetG, flowGs);
             break;
         case ABORT_GAP:
             if (now - _t0 >= _cfg.abortGapMs) pressStop(now);
@@ -75,12 +85,18 @@ public:
 private:
     // Right after a tare the scale can still report the old weight for a moment.
     static const uint32_t GRACE_MS = 1500;
+    // Espresso rarely flows faster than this; a bump on the scale can read much
+    // higher, and must not trigger a stop far short of the target.
+    static constexpr float MAX_FLOW_GS = 5.0f;
 
-    bool checkEnd(uint32_t now, float grams, bool scaleOk, float targetG) {
+    bool checkEnd(uint32_t now, float grams, bool scaleOk, float targetG, float flowGs) {
         uint32_t elapsed = now - _shotStart;
+        float flow = flowGs < 0 ? 0 : (flowGs > MAX_FLOW_GS ? MAX_FLOW_GS : flowGs);
+        _stopWeight = grams;
+        _stopFlow   = flow;
         if (!scaleOk)                         { end(now, SCALE_LOST);     return true; }
         if (elapsed >= _cfg.maxShotMs)        { end(now, TIMEOUT);        return true; }
-        if (elapsed >= GRACE_MS && grams >= targetG - _cfg.stopOffsetG)
+        if (elapsed >= GRACE_MS && grams + flow * _lagS >= targetG - _cfg.stopOffsetG)
                                               { end(now, TARGET_REACHED); return true; }
         return false;
     }
@@ -111,4 +127,5 @@ private:
     State      _state  = IDLE;
     Reason     _reason = NONE;
     uint32_t   _t0 = 0, _shotStart = 0;
+    float      _lagS = 0, _stopWeight = 0, _stopFlow = 0;
 };

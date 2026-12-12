@@ -1,11 +1,14 @@
 // PC-side check of the shot sequence and protocol helpers:
 //   g++ -std=c++17 -Isrc test/test_shot.cpp -o /tmp/t && /tmp/t
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 #include "bookoo.h"
+#include "flow.h"
 #include "idle_timer.h"
+#include "learner.h"
 #include "shot.h"
 
 static std::vector<std::string> ev;
@@ -52,6 +55,54 @@ int main() {
     { ev.clear(); ShotController s(cfg, btn, sc); uint32_t t0 = 0xFFFFF000u; T = t0; s.start(T);
       for (uint32_t i = 0; i < 40000; i += 5) { T = t0 + i; s.tick(T, i > 20000 ? 40.0f : 0, true, 36.0f); }
       assert(ev.size() == 7 && !s.active()); }
+
+    // --- predictive stop: 2 g/s flow, 1.0 s lag -> stop decided at 34 g (36 - 2 x 1.0)
+    { ev.clear(); ShotController s(cfg, btn, sc); s.setLagSeconds(1.0f); T = 1000; s.start(T);
+      for (T = 1000; T < 60000; T += 5) {
+          float w = T > 13000 ? (T - 13000) * 0.002f : 0, flow = T > 13000 ? 2.0f : 0;
+          s.tick(T, w, true, 36.0f, flow); }
+      dump("predict");
+      assert(ev[4] == "30000:DOWN"); assert(s.lastReason() == ShotController::TARGET_REACHED);
+      assert(fabsf(s.stopWeight() - 34.0f) < 0.01f && s.stopFlow() == 2.0f); }
+    // --- a bump on the scale (huge flow reading) is capped at 5 g/s: no stop at 20 g
+    { ev.clear(); ShotController s(cfg, btn, sc); s.setLagSeconds(1.0f); T = 0; s.start(T);
+      T = 15000; s.tick(T, 20.0f, true, 36.0f, 500.0f);
+      assert(s.state() == ShotController::BREWING); }
+
+    // --- flow estimator: 2 g/s ramp sampled every 100 ms
+    { FlowEstimator f; for (uint32_t t = 0; t <= 3000; t += 100) f.add(t, t * 0.002f);
+      assert(fabsf(f.gramsPerSec(3000) - 2.0f) < 0.01f);
+      FlowEstimator e; assert(e.gramsPerSec(1000) == 0.0f);          // no data
+      e.add(0, 5.0f); e.add(100, 5.0f); assert(e.gramsPerSec(100) == 0.0f); }   // too few points
+
+    // --- learner: stop decided at 34 g @ 2 g/s, settles at 35 g -> this shot's lag 0.5 s
+    LearnerConfig lc = {0.0f, 2.0f, 0.3f, 0.5f, 0.15f, 2000, 8000, 3.0f};
+    { OvershootLearner L(lc, 1.0f); L.begin(0, 34.0f, 2.0f, 36.0f);
+      bool done = false;
+      for (uint32_t t = 0; t <= 10000 && !done; t += 50) done = L.update(t, t < 500 ? 34.0f + t * 0.002f : 35.0f);
+      assert(done && L.outcome() == OvershootLearner::LEARNED && L.hasFinal());
+      assert(fabsf(L.finalWeight() - 35.0f) < 0.01f && fabsf(L.error() + 1.0f) < 0.01f);
+      assert(fabsf(L.shotLag() - 0.5f) < 0.01f);
+      assert(fabsf(L.lag() - 0.85f) < 0.01f); }                      // 1.0 + 0.3 x (0.5 - 1.0)
+    // repeated shots converge on the true lag
+    { OvershootLearner L(lc, 0.5f);
+      for (int shot = 0; shot < 15; shot++) {
+          L.begin(0, 34.0f, 2.0f, 36.0f);
+          for (uint32_t t = 0; t <= 10000; t += 50) if (L.update(t, 36.0f)) break; }   // true lag 1.0 s
+      assert(fabsf(L.lag() - 1.0f) < 0.01f); }
+    // cup lifted while settling: rejected, nothing learned, no final weight
+    { OvershootLearner L(lc, 0.5f); L.begin(0, 34.0f, 2.0f, 36.0f);
+      assert(L.update(1000, -250.0f)); assert(L.outcome() == OvershootLearner::REJECTED);
+      assert(!L.hasFinal() && L.lag() == 0.5f); }
+    // flow too low to learn from: rejected but the final weight is still reported
+    { OvershootLearner L(lc, 0.5f); L.begin(0, 34.0f, 0.1f, 36.0f);
+      bool done = false;
+      for (uint32_t t = 0; t <= 10000 && !done; t += 50) done = L.update(t, 34.2f);
+      assert(L.outcome() == OvershootLearner::REJECTED && L.hasFinal() && L.lag() == 0.5f); }
+    // learned lag is clamped
+    { OvershootLearner L(lc, 0.5f); L.begin(0, 30.0f, 0.5f, 36.0f);
+      for (uint32_t t = 0; t <= 10000; t += 50) if (L.update(t, 40.0f)) break;       // 10 g / 0.5 = 20 s
+      assert(L.shotLag() == 2.0f && L.lag() <= 2.0f); }
 
     // --- protocol
     auto f = bookoo::makeCmd(bookoo::CMD_TIMER_START); assert(f.b[5] == 0x0D);

@@ -15,9 +15,19 @@
 #define STOP_PRESS_MS         250     // press length that stops the shot
 #define ABORT_GAP_MS          300     // pause between release and stop-press if STOP is hit during the hold
 #define MAX_SHOT_MS           90000   // safety: stop the shot no matter what after this long
-#define STOP_OFFSET_G         0.0f    // stop this many grams BEFORE target (to allow for drips). 0 = stop at target
+#define STOP_OFFSET_G         0.0f    // extra fixed grams to stop early, on top of the learned lag. Usually 0
 #define START_MAX_WEIGHT_G    5.0f    // refuse to start if the scale reads more than this (i.e. it was not tared)
 #define SLEEP_IDLE_MS         300000  // sleep after 5 minutes without user activity
+
+// ---- Early stop (flow x learned lag) ----------------------------------------
+// Coffee keeps landing for a moment after the stop (BLE delay, button, valve,
+// drips). The shot stops when weight + flow x lag reaches the target, and the
+// lag is re-learned after every shot that reached its target (saved in flash).
+// Hold the knob 3 s while idle to reset the learned lag to LAG_DEFAULT_S.
+#define PREDICTIVE_STOP       1       // 0 = stop when the weight reaches the target (still measures)
+#define LAG_DEFAULT_S         0.5f    // starting guess, seconds
+#define LAG_MAX_S             2.0f    // learned lag is kept within 0..this
+#define LAG_LEARN_RATE        0.3f    // 0..1: how much each shot moves the estimate
 
 // ---- Sleep -----------------------------------------------------------------
 // 1 = deep sleep: lowest power; only touching the screen wakes it (the knob's

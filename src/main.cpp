@@ -19,7 +19,9 @@
 
 #include "bookoo.h"
 #include "config.h"
+#include "flow.h"
 #include "idle_timer.h"
+#include "learner.h"
 #include "shot.h"
 
 // ============================================================================
@@ -376,6 +378,69 @@ static void saveTargetIfIdle() {
     }
 }
 
+// ============================================================================
+//  Early stop: flow estimate + learned stop lag (see flow.h / learner.h)
+// ============================================================================
+static FlowEstimator gFlow;
+static const LearnerConfig kLearnCfg = {
+    0.0f, LAG_MAX_S,   // lag range, seconds
+    LAG_LEARN_RATE,
+    0.5f,              // min flow at the stop to learn from (g/s)
+    0.15f,             // settle band (g)
+    2000,              // settled after 2 s without change
+    8000,              // give up waiting after 8 s
+    3.0f,              // weight this far below the stop weight = cup lifted
+};
+static OvershootLearner learner(kLearnCfg, LAG_DEFAULT_S);
+
+static void setLearnedLag(float s, bool save) {
+    learner.setLag(s);
+    shot.setLagSeconds(PREDICTIVE_STOP ? learner.lag() : 0.0f);
+    if (save) prefs.putFloat("lag", learner.lag());
+}
+
+// Feed each new weight frame from the scale into the flow estimator.
+static void trackFlow() {
+    static uint32_t lastFrame = 0;
+    uint32_t frame = gLastFrameMs;
+    if (frame != lastFrame) {
+        lastFrame = frame;
+        gFlow.add(frame, gWeight);
+    }
+}
+
+// After a shot that reached its target, wait for the cup to settle and learn
+// how much landed after the stop.
+static void updateLearning(uint32_t now) {
+    static bool wasActive = false;
+    bool active = shot.active();
+    if (active && !wasActive) learner.cancel();
+    if (!active && wasActive && shot.lastReason() == ShotController::TARGET_REACHED) {
+        learner.begin(now, shot.stopWeight(), shot.stopFlow(), targetG());
+    }
+    wasActive = active;
+
+    if (learner.status() != OvershootLearner::SETTLING) return;
+    if (!scaleOk()) { learner.cancel(); return; }
+    if (!learner.update(now, gWeight)) return;
+
+    if (!learner.hasFinal()) {
+        Serial.println("Shot result: cup lifted before it settled - not learned");
+        return;
+    }
+    Serial.printf("Shot result: target %.1f g, stop decided at %.1f g @ %.2f g/s, "
+                  "final %.1f g (%+.1f g)\r\n",
+                  targetG(), learner.stopWeight(), learner.stopFlow(),
+                  learner.finalWeight(), learner.error());
+    if (learner.outcome() == OvershootLearner::LEARNED) {
+        setLearnedLag(learner.lag(), true);
+        Serial.printf("  this shot's lag %.2f s -> learned lag %.2f s\r\n",
+                      learner.shotLag(), learner.lag());
+    } else {
+        Serial.println("  flow too low or result inconsistent - not learned");
+    }
+}
+
 static void showMessage(const char* m);
 
 static void startShot(uint32_t now) {
@@ -398,6 +463,7 @@ static void startShot(uint32_t now) {
 static void handleKnobSwitch() {
     static bool     lastPressed = false;
     static uint32_t pressStart  = 0;
+    static bool     longHandled = false;
 
     bool pressed = (digitalRead(PIN_ENC_SW) == LOW);
     uint32_t now = millis();
@@ -412,8 +478,15 @@ static void handleKnobSwitch() {
     }
 
     if (pressed && !lastPressed) {
-        pressStart = now;
-    } else if (!pressed && lastPressed && (now - pressStart >= 30)) {
+        pressStart  = now;
+        longHandled = false;
+    } else if (pressed && !longHandled && !shot.active() && (now - pressStart >= 3000)) {
+        // Hold 3 s while idle: forget the learned stop lag.
+        longHandled = true;
+        setLearnedLag(LAG_DEFAULT_S, true);
+        showMessage("Stop lag reset");
+        Serial.printf("Learned stop lag reset to %.2f s\r\n", learner.lag());
+    } else if (!pressed && lastPressed && !longHandled && (now - pressStart >= 30)) {
         // Short click on knob switch triggers START / STOP.
         if (shot.active()) {
             shot.stop(now);
@@ -658,7 +731,15 @@ static void updateUi() {
         case ShotController::STOP_PRESS: status = "Stopping"; break;
         default:
             switch (shot.lastReason()) {
-            case ShotController::TARGET_REACHED: status = "Done"; break;
+            case ShotController::TARGET_REACHED:
+                if (learner.status() == OvershootLearner::SETTLING) {
+                    status = "Done - settling...";
+                } else if (learner.status() == OvershootLearner::DONE && learner.hasFinal()) {
+                    snprintf(buf, sizeof(buf), "Done  %+.1f g", learner.error());
+                } else {
+                    status = "Done";
+                }
+                break;
             case ShotController::USER_STOP:      status = "Stopped"; break;
             case ShotController::TIMEOUT:        status = "Stopped: time limit"; break;
             case ShotController::SCALE_LOST:     status = "Stopped: scale lost"; break;
@@ -957,6 +1038,9 @@ void setup() {
     prefs.begin("brew", false);
     targetDg = constrain(prefs.getInt("target", targetDg),
                          (int32_t)(TARGET_MIN_G * 10), (int32_t)(TARGET_MAX_G * 10));
+    setLearnedLag(prefs.getFloat("lag", LAG_DEFAULT_S), false);
+    Serial.printf("Learned stop lag: %.2f s (predictive stop %s)\r\n",
+                  learner.lag(), PREDICTIVE_STOP ? "on" : "off");
 
     // LVGL
     lv_init();
@@ -997,7 +1081,9 @@ void loop() {
     }
 
     // Shot timing first, so screen drawing can never delay a button edge by more than one frame.
-    shot.tick(millis(), gWeight, scaleOk(), targetG());
+    trackFlow();
+    shot.tick(millis(), gWeight, scaleOk(), targetG(), gFlow.gramsPerSec(millis()));
+    updateLearning(millis());
 
     static int32_t lastEncoderCount = 0;
     int32_t encoderCount = encCount;

@@ -9,8 +9,27 @@ CrowPanel 1.46" rotary display + Bookoo Themis Ultra + Bambino Plus.
 3. Tap **START**:
    - the Bambino button is pressed and held for 10 s, then released
    - the scale's timer is reset and started at the moment of the press
-4. When the scale reads the target weight, the button is pressed for 250 ms and the scale's timer is stopped.
+4. Just before the scale reaches the target weight, the button is pressed for 250 ms and the scale's timer is stopped.
    Short-press the rotary knob to stop a shot early.
+
+### Early stop (learns your setup)
+
+Coffee keeps landing for a moment after the stop: Bluetooth delay, the button
+press, the valve closing and drips. So the shot stops when
+`weight + flow x lag >= target`, where flow (g/s) comes from the last second of
+scale readings and **lag** is a learned number of seconds.
+
+After every shot that reached its target, the display waits for the cup to
+settle (status shows "Done - settling..."), then shows how far off it landed,
+e.g. **"Done +0.4 g"**. It then updates the lag:
+`lag = overshoot / flow at the stop`, blended 30 % into the previous value.
+It gets close within 3 to 5 shots and keeps adapting to grind or dose changes.
+
+Only one number is stored (in flash, like the target weight), so nothing grows
+over time. Shots that were stopped by hand, timed out, lost the scale, or had
+the cup lifted before settling are not learned from. Hold the knob for 3 s
+while idle to reset the lag to its default. The serial log prints each shot's
+stop weight, flow, final weight and learned lag.
 
 While idle, **START** begins a shot, **TARE** tares the connected scale, and **OFF**
 powers off the scale (`SCALE_OFF_WITH_DISPLAY`) and puts the display to sleep.
@@ -160,10 +179,14 @@ If the build can't find `Panel_ST77961`, use the LovyanGFX copy from Elecrow's r
 | `TARE_ON_START` | 0 | 1 = display tares the scale when START is tapped |
 | `START_HOLD_MS` | 10000 | length of the start press |
 | `STOP_PRESS_MS` | 250 | length of the stop press |
-| `STOP_OFFSET_G` | 0.0 | stop this many grams early to allow for drips |
+| `STOP_OFFSET_G` | 0.0 | extra fixed grams to stop early, on top of the learned lag |
+| `PREDICTIVE_STOP` | 1 | 1 = stop at weight + flow x learned lag; 0 = stop at the weight itself |
+| `LAG_DEFAULT_S` | 0.5 | starting guess for the stop lag, in seconds |
+| `LAG_MAX_S` | 2.0 | the learned lag is kept within 0 to this |
+| `LAG_LEARN_RATE` | 0.3 | how much each shot moves the learned lag (0 to 1) |
 | `START_MAX_WEIGHT_G` | 5.0 | START is refused above this ("Tare the scale first") |
 | `MAX_SHOT_MS` | 90000 | hard time limit |
-| `ENC_EDGES_PER_CLICK` | 4 | set to 2 if one step takes two clicks |
+| `ENC_EDGES_PER_CLICK` | 2 | encoder edges per knob click; change if one click moves two steps or none |
 | `SCALE_NAME_FILTER` | "" | pin to one scale, e.g. "246641" |
 
 ## Test the logic on a PC
