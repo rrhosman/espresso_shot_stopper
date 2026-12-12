@@ -17,6 +17,7 @@ enum Cmd : uint8_t {
     CMD_TIMER_RESET    = 0x06,
     CMD_TARE_AND_START = 0x07,
     CMD_SET_MODE       = 0x0C,   // app-observed, undocumented: v1 = v2 = mode (1 = flow)
+    CMD_SHUTDOWN       = 0x15,   // power the scale off (Ultra firmware V4.0.0+, not while charging)
 };
 
 struct Frame { uint8_t b[6]; };

@@ -13,19 +13,27 @@ CrowPanel 1.46" rotary display + Bookoo Themis Ultra + Bambino Plus.
    Short-press the rotary knob to stop a shot early.
 
 While idle, **START** begins a shot, **TARE** tares the connected scale, and **OFF**
-puts the device into low-power sleep. During a shot, **START** changes to **STOP**;
-**OFF** and **TARE** are disabled. The shot also stops automatically if the scale
-disconnects or after 90 s.
+powers off the scale (`SCALE_OFF_WITH_DISPLAY`) and puts the display to sleep.
+During a shot, **START** changes to **STOP**; **OFF** and **TARE** are disabled.
+The shot also stops automatically if the scale disconnects or after 90 s.
+START is refused if the scale reads more than 5 g either way: positive means it
+was not tared, negative usually means it was tared with the cup on and the cup
+was then lifted off.
 
-After five minutes without touch or knob activity, the device enters light sleep.
-It never sleeps during a software-controlled shot; manual machine-button presses
-are not detected. Touching the screen or pressing the rotary knob should wake it;
-the wake action is ignored so it does not start a shot. Light sleep keeps the
-touch controller powered, uses active-low GPIO wake on GPIO13 (touch) and GPIO41
-(knob switch), and polls the touch controller every 50 ms as a fallback. BLE
-disconnects during sleep and reconnects after wake. The serial log reports the
-wake input levels and detected wake cause. The knob's rotation is not a wake
-source.
+After five minutes without touch or knob activity, the display goes to sleep
+(the scale is left on). It never sleeps during a software-controlled shot;
+manual machine-button presses are not detected.
+
+**Sleep modes** (`USE_DEEP_SLEEP` in `config.h`):
+- **Deep sleep (default):** lowest power. Touch the screen to wake; the firmware
+  restarts and reconnects to the scale. The knob cannot wake it: its pins
+  (GPIO41/42/45) are not RTC GPIOs, and only GPIO0-21 can wake an ESP32-S3 from
+  deep sleep. The touch controller's INT line (GPIO5) is the wake source, so the
+  power rails (GPIO1/2) and touch reset (GPIO13) are held on during sleep.
+- **Light sleep:** touch or a knob press wakes it, without a restart.
+
+The touch that wakes the device is ignored, so it does not start a shot. The
+serial log reports the wake input levels and the wake cause.
 
 ## Requirements & Prerequisites
 
@@ -147,6 +155,8 @@ If the build can't find `Panel_ST77961`, use the LovyanGFX copy from Elecrow's r
 | Define | Default | Meaning |
 |---|---|---|
 | `SLEEP_IDLE_MS` | 300000 | low-power sleep timeout after user activity, in milliseconds |
+| `USE_DEEP_SLEEP` | 1 | 1 = deep sleep (touch wakes), 0 = light sleep (touch or knob press wakes) |
+| `SCALE_OFF_WITH_DISPLAY` | 1 | 1 = OFF button also powers off the scale (Ultra firmware V4.0.0+) |
 | `TARE_ON_START` | 0 | 1 = display tares the scale when START is tapped |
 | `START_HOLD_MS` | 10000 | length of the start press |
 | `STOP_PRESS_MS` | 250 | length of the stop press |

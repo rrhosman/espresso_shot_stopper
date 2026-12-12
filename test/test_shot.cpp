@@ -60,6 +60,7 @@ int main() {
     f = bookoo::makeCmd(bookoo::CMD_TARE);        assert(f.b[5] == 0x08);
     f = bookoo::makeCmd(bookoo::CMD_TARE_AND_START); assert(f.b[5] == 0x0E);
     f = bookoo::makeCmd(bookoo::CMD_SET_MODE, 1, 1); assert(f.b[5] == 0x05);
+    f = bookoo::makeCmd(bookoo::CMD_SHUTDOWN);    assert(f.b[5] == 0x1C);   // 03 0A 15 00 00 1C per Bookoo doc
     uint8_t d[20] = {0x03,0x0B, 0x00,0x61,0xA8, 0x01, '+', 0x00,0x0E,0x10, '+', 0x00,0xC8, 87, 0,0,0,0,0, 0};
     for (int i = 0; i < 19; i++) d[19] ^= d[i];
     bookoo::Reading r; assert(bookoo::parseWeight(d, 20, r));

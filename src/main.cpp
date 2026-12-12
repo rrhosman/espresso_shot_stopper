@@ -278,9 +278,6 @@ static void bleTask(void*) {
 // ============================================================================
 //  Bambino button + shot sequencer
 // ============================================================================
-static bool     gDemoMode    = false;
-static uint32_t gDemoStartMs = 0;
-
 static void setBrewButton(bool pressed) {
     if (pressed) {
         digitalWrite(BREW_PIN, HIGH);
@@ -307,19 +304,8 @@ static const ShotConfig kShotCfg = {
 static ShotController shot(kShotCfg, setBrewButton, shotScaleCmd);
 
 static bool scaleOk() {
-    if (gDemoMode) return true;
     // Signed difference: the BLE task may stamp a frame after we read millis().
     return gConnected && (int32_t)(millis() - gLastFrameMs) < SCALE_STALE_MS;
-}
-
-static void updateDemoScale() {
-    if (!gDemoMode) return;
-    if (shot.active()) {
-        uint32_t elapsed = millis() - gDemoStartMs;
-        gScaleTimer = elapsed;
-        // Simulate ~3s pre-infusion delay, then ~1.8 g/s flow
-        gWeight = (elapsed > 3000) ? ((elapsed - 3000) * 0.0018f) : 0.0f;
-    }
 }
 
 // ============================================================================
@@ -383,19 +369,17 @@ static void showMessage(const char* m);
 
 static void startShot(uint32_t now) {
     if (shot.active()) return;
+    float w = gWeight;
     if (!scaleOk()) {
-        showMessage("No scale (hold knob for demo)");
+        showMessage("No scale connected");
         Serial.println("START refused: scale is not connected");
-    } else if (!gDemoMode && !TARE_ON_START && gWeight > START_MAX_WEIGHT_G) {
-        showMessage("Tare the scale first");
-        Serial.printf("START refused: weight %.1f g is above the %.1f g limit\r\n",
-                      gWeight, (float)START_MAX_WEIGHT_G);
+    } else if (!TARE_ON_START && fabsf(w) > START_MAX_WEIGHT_G) {
+        // Too heavy = not tared. Too negative = tared with the cup on, then the
+        // cup was lifted off; the target would never be reached.
+        showMessage(w > 0 ? "Tare the scale first" : "Cup missing? Re-tare");
+        Serial.printf("START refused: weight %.1f g is outside +/-%.1f g\r\n",
+                      w, (float)START_MAX_WEIGHT_G);
     } else {
-        if (gDemoMode) {
-            gWeight      = 0.0f;
-            gScaleTimer  = 0;
-            gDemoStartMs = now;
-        }
         shot.start(now);
     }
 }
@@ -403,7 +387,6 @@ static void startShot(uint32_t now) {
 static void handleKnobSwitch() {
     static bool     lastPressed = false;
     static uint32_t pressStart  = 0;
-    static bool     longHandled = false;
 
     bool pressed = (digitalRead(PIN_ENC_SW) == LOW);
     uint32_t now = millis();
@@ -418,19 +401,8 @@ static void handleKnobSwitch() {
     }
 
     if (pressed && !lastPressed) {
-        pressStart  = now;
-        longHandled = false;
-    } else if (pressed && !longHandled && (now - pressStart >= 800)) {
-        longHandled = true;
-        if (!shot.active()) {
-            gDemoMode   = !gDemoMode;
-            gWeight     = 0.0f;
-            gScaleTimer = 0;
-            gBattery    = 100;
-            showMessage(gDemoMode ? "Demo scale ON" : "Demo scale OFF");
-            Serial.printf("Demo scale %s\r\n", gDemoMode ? "ON" : "OFF");
-        }
-    } else if (!pressed && lastPressed && !longHandled && (now - pressStart >= 30)) {
+        pressStart = now;
+    } else if (!pressed && lastPressed && (now - pressStart >= 30)) {
         // Short click on knob switch triggers START / STOP.
         if (shot.active()) {
             shot.stop(now);
@@ -541,15 +513,10 @@ static void onTareButton(lv_event_t*) {
     if (shot.active()) {
         showMessage("Stop shot before tare");
     } else if (!scaleOk()) {
-        showMessage("No scale (hold knob for demo)");
+        showMessage("No scale connected");
     } else {
-        if (gDemoMode) {
-            gWeight = 0.0f;
-            showMessage("Scale tared");
-        } else {
-            queueScaleCmd(bookoo::CMD_TARE);
-            showMessage("Taring scale...");
-        }
+        queueScaleCmd(bookoo::CMD_TARE);
+        showMessage("Taring scale...");
     }
 }
 
@@ -633,96 +600,98 @@ static void buildUi() {
     lv_label_set_text(uiTimer, "--.-s");
 }
 
+// LVGL redraws a widget whenever its text or style is set, even to the same
+// value, and redrawing the screen over SPI delays the shot checks in loop().
+// So the helpers below only touch LVGL when something actually changed.
+static void setTextIfChanged(lv_obj_t* label, const char* text) {
+    if (strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
+
+// One look per button: normal, greyed out, or (START only) red STOP.
+enum ButtonLook { LOOK_UNSET, LOOK_NORMAL, LOOK_DISABLED, LOOK_STOP };
+
+static void applyButtonLook(lv_obj_t* btn, lv_obj_t* label, ButtonLook look,
+                            ButtonLook& current, uint32_t top, uint32_t bottom, uint32_t edge) {
+    if (look == current) return;
+    current = look;
+    if (look == LOOK_DISABLED) {
+        setButtonPalette(btn, 0x484844, 0x333532, 0x5D605C);
+        lv_obj_add_state(btn, LV_STATE_DISABLED);
+    } else if (look == LOOK_STOP) {
+        setButtonPalette(btn, 0xA94F40, 0x793A31, 0xD17E6D);
+        lv_obj_clear_state(btn, LV_STATE_DISABLED);
+    } else {
+        setButtonPalette(btn, top, bottom, edge);
+        lv_obj_clear_state(btn, LV_STATE_DISABLED);
+    }
+    lv_obj_set_style_text_color(label, lv_color_hex(look == LOOK_DISABLED ? 0x777A74 : 0xF5F0E7), 0);
+}
+
 static void updateUi() {
     bool ok     = scaleOk();
     bool active = shot.active();
     float w     = gWeight;
+    char buf[48];
 
     // Status line
+    const char* status = buf;
     if ((int32_t)(uiMsgUntil - millis()) > 0) {
-        lv_label_set_text(uiStatus, uiMsg);
+        status = uiMsg;
     } else if (!ok) {
-        lv_label_set_text(uiStatus, "Searching for scale...");
+        status = "Searching for scale...";
     } else {
         switch (shot.state()) {
-        case ShotController::HOLDING:    lv_label_set_text(uiStatus, "Starting (holding button)"); break;
-        case ShotController::BREWING:    lv_label_set_text(uiStatus, "Brewing"); break;
+        case ShotController::HOLDING:    status = "Starting (holding button)"; break;
+        case ShotController::BREWING:    status = "Brewing"; break;
         case ShotController::ABORT_GAP:
-        case ShotController::STOP_PRESS: lv_label_set_text(uiStatus, "Stopping"); break;
+        case ShotController::STOP_PRESS: status = "Stopping"; break;
         default:
             switch (shot.lastReason()) {
-            case ShotController::TARGET_REACHED: lv_label_set_text(uiStatus, "Done"); break;
-            case ShotController::USER_STOP:      lv_label_set_text(uiStatus, "Stopped"); break;
-            case ShotController::TIMEOUT:        lv_label_set_text(uiStatus, "Stopped: time limit"); break;
-            case ShotController::SCALE_LOST:     lv_label_set_text(uiStatus, "Stopped: scale lost"); break;
-            default:
-                if (gDemoMode) {
-                    lv_label_set_text(uiStatus, "Demo scale ready");
-                } else {
-                    lv_label_set_text_fmt(uiStatus, "Scale ready  %d%%", gBattery);
-                }
-                break;
+            case ShotController::TARGET_REACHED: status = "Done"; break;
+            case ShotController::USER_STOP:      status = "Stopped"; break;
+            case ShotController::TIMEOUT:        status = "Stopped: time limit"; break;
+            case ShotController::SCALE_LOST:     status = "Stopped: scale lost"; break;
+            default: snprintf(buf, sizeof(buf), "Scale ready  %d%%", gBattery); break;
             }
         }
     }
+    setTextIfChanged(uiStatus, status);
 
-    const char* actionText = active ? "STOP" : "START";
-    lv_label_set_text(uiStartLabel, actionText);
+    setTextIfChanged(uiStartLabel, active ? "STOP" : "START");
+
+    // Timer and progress arc (lv_arc_set_value already ignores unchanged values)
     if (ok) {
-        lv_label_set_text_fmt(uiTimer, "%lu.%lus",
-                              (unsigned long)(gScaleTimer / 1000),
-                              (unsigned long)((gScaleTimer % 1000) / 100));
-        lv_arc_set_value(uiProgressArc,
-                         constrain((int)(w / targetG() * 1000), 0, 1000));
+        uint32_t t = gScaleTimer;
+        snprintf(buf, sizeof(buf), "%lu.%lus",
+                 (unsigned long)(t / 1000), (unsigned long)((t % 1000) / 100));
+        setTextIfChanged(uiTimer, buf);
+        lv_arc_set_value(uiProgressArc, constrain((int)(w / targetG() * 1000), 0, 1000));
     } else {
-        lv_label_set_text(uiTimer, "--.-s");
+        setTextIfChanged(uiTimer, "--.-s");
         lv_arc_set_value(uiProgressArc, 0);
     }
 
+    // Weight / target
     if (ok) {
         int dg = (int)lroundf(w * 10);
-        lv_label_set_text_fmt(uiWeight, "%s%d.%d/#D6A45F %d.%dg#",
-                              dg < 0 ? "-" : "", abs(dg) / 10, abs(dg) % 10,
-                              (int)(targetDg / 10), (int)(targetDg % 10));
+        snprintf(buf, sizeof(buf), "%s%d.%d/#D6A45F %d.%dg#",
+                 dg < 0 ? "-" : "", abs(dg) / 10, abs(dg) % 10,
+                 (int)(targetDg / 10), (int)(targetDg % 10));
     } else {
-        lv_label_set_text_fmt(uiWeight, "--.-/#D6A45F %d.%dg#",
-                              (int)(targetDg / 10), (int)(targetDg % 10));
+        snprintf(buf, sizeof(buf), "--.-/#D6A45F %d.%dg#",
+                 (int)(targetDg / 10), (int)(targetDg % 10));
     }
+    setTextIfChanged(uiWeight, buf);
 
-    bool tareDisabled = active || !ok;
-    bool startDisabled = !ok && !active;
-    if (active) {
-        setButtonPalette(uiOffSector, 0x484844, 0x333532, 0x5D605C);
-    } else {
-        setButtonPalette(uiOffSector, 0x965A4B, 0x704035, 0xC08A75);
-    }
-    if (tareDisabled) {
-        setButtonPalette(uiTareSector, 0x484844, 0x333532, 0x5D605C);
-    } else {
-        setButtonPalette(uiTareSector, 0x526E70, 0x354F51, 0x819B96);
-    }
-    if (active) {
-        setButtonPalette(uiStartSector, 0xA94F40, 0x793A31, 0xD17E6D);
-    } else if (startDisabled) {
-        setButtonPalette(uiStartSector, 0x484844, 0x333532, 0x5D605C);
-    } else {
-        setButtonPalette(uiStartSector, 0x4C805C, 0x2D5E40, 0x89A58A);
-    }
-    lv_obj_set_style_text_color(uiOffLabel,
-                                active ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
-    lv_obj_set_style_text_color(uiTareLabel,
-                                tareDisabled ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
-    lv_obj_set_style_text_color(uiStartLabel,
-                                startDisabled ? lv_color_hex(0x777A74) : lv_color_hex(0xF5F0E7), 0);
-    if (active) {
-        lv_obj_add_state(uiOffSector, LV_STATE_DISABLED);
-    } else {
-        lv_obj_clear_state(uiOffSector, LV_STATE_DISABLED);
-    }
-    if (tareDisabled) lv_obj_add_state(uiTareSector, LV_STATE_DISABLED);
-    else lv_obj_clear_state(uiTareSector, LV_STATE_DISABLED);
-    if (startDisabled) lv_obj_add_state(uiStartSector, LV_STATE_DISABLED);
-    else lv_obj_clear_state(uiStartSector, LV_STATE_DISABLED);
+    // Buttons
+    static ButtonLook offLook = LOOK_UNSET, tareLook = LOOK_UNSET, startLook = LOOK_UNSET;
+    applyButtonLook(uiOffSector, uiOffLabel, active ? LOOK_DISABLED : LOOK_NORMAL,
+                    offLook, 0x965A4B, 0x704035, 0xC08A75);
+    applyButtonLook(uiTareSector, uiTareLabel, (active || !ok) ? LOOK_DISABLED : LOOK_NORMAL,
+                    tareLook, 0x526E70, 0x354F51, 0x819B96);
+    applyButtonLook(uiStartSector, uiStartLabel,
+                    active ? LOOK_STOP : (!ok ? LOOK_DISABLED : LOOK_NORMAL),
+                    startLook, 0x4C805C, 0x2D5E40, 0x89A58A);
 }
 
 static void enterLowPowerSleep() {
@@ -826,6 +795,86 @@ static void enterLowPowerSleep() {
     lv_timer_handler();
 }
 
+// Ask the scale to power off, and give the BLE task time to send it.
+static void sendScaleShutdown() {
+    if (!gConnected) return;
+    Serial.println("Sending scale shutdown");
+    queueScaleCmd(bookoo::CMD_SHUTDOWN);
+    uint32_t start = millis();
+    while (uxQueueMessagesWaiting(gCmdQueue) > 0 && millis() - start < 1000) delay(10);
+    delay(300);   // the BLE task has dequeued it; let the write itself finish
+}
+
+// Deep sleep: only the touch controller's INT line (an RTC-capable GPIO) can
+// wake the chip. Waking runs setup() again from the start.
+static void enterDeepSleep(bool turnScaleOff) {
+    gpio_num_t wakePin = (gpio_num_t)PIN_TOUCH_INT;
+    if (digitalRead(PIN_TOUCH_INT) == LOW) {
+        Serial.println("Sleep deferred: touch interrupt is active");
+        gIdleTimer.activity(millis());
+        return;
+    }
+    if (targetDirty) {   // RAM is lost in deep sleep
+        prefs.putInt("target", targetDg);
+        targetDirty = false;
+    }
+
+    showMessage(turnScaleOff && gConnected ? "Turning off scale..." : "Going to sleep...");
+    updateUi();
+    lv_timer_handler();
+
+    if (turnScaleOff) sendScaleShutdown();
+
+    // Stop BLE so the scale sees a clean disconnect. Deep sleep cuts the radio
+    // anyway, so a timeout here is not fatal.
+    gSleepRequested.store(true);
+    uint32_t start = millis();
+    while (!gBleStopped.load() && millis() - start < 7000) delay(10);
+    if (!gBleStopped.load()) Serial.println("BLE did not stop in time; sleeping anyway");
+
+    // Display off. The power rails stay on (held below) so the touch
+    // controller keeps scanning and can pull INT low to wake us.
+    gfx.sleep();
+    pinMode(BREW_PIN, INPUT);
+    digitalWrite(PIN_LCD_BL, LOW);
+    digitalWrite(PIN_PWR_1, HIGH);
+    digitalWrite(PIN_PWR_2, HIGH);
+    digitalWrite(PIN_TOUCH_RST, HIGH);
+    for (gpio_num_t pin : kSleepHeldPins) {
+        esp_err_t err = gpio_hold_en(pin);
+        if (err != ESP_OK) {
+            Serial.printf("Cannot hold GPIO %d for sleep: %s\r\n", (int)pin, esp_err_to_name(err));
+        }
+    }
+    gpio_deep_sleep_hold_en();
+
+    // Wake when INT goes low. Keep the RTC peripherals powered so the pull-up holds.
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+    esp_err_t err = esp_sleep_enable_ext0_wakeup(wakePin, 0);
+    if (err == ESP_OK) err = rtc_gpio_pullup_en(wakePin);
+    if (err == ESP_OK) err = rtc_gpio_pulldown_dis(wakePin);
+    if (err != ESP_OK) {
+        Serial.printf("Cannot configure touch wake: %s; restarting\r\n", esp_err_to_name(err));
+        Serial.flush();
+        ESP.restart();
+    }
+
+    Serial.printf("Entering deep sleep; touch the screen to wake (GPIO %d)\r\n", PIN_TOUCH_INT);
+    Serial.flush();
+    esp_deep_sleep_start();
+}
+
+// OFF button (fromOffButton = true) and idle timeout both end up here.
+static void enterSleep(bool fromOffButton) {
+    bool turnScaleOff = fromOffButton && SCALE_OFF_WITH_DISPLAY;
+#if USE_DEEP_SLEEP
+    enterDeepSleep(turnScaleOff);
+#else
+    if (turnScaleOff) sendScaleShutdown();
+    enterLowPowerSleep();
+#endif
+}
+
 // ============================================================================
 //  setup / loop
 // ============================================================================
@@ -870,7 +919,7 @@ void setup() {
     pinMode(PIN_LCD_BL, OUTPUT);
     digitalWrite(PIN_LCD_BL, HIGH);
 
-    // Touch (reset both pins 5 and 13 so either wiki/factory wiring works)
+    // Touch controller reset, then its interrupt line as an input
     pinMode(PIN_TOUCH_RST, OUTPUT);
     digitalWrite(PIN_TOUCH_RST, LOW);  delay(10);
     digitalWrite(PIN_TOUCH_RST, HIGH); delay(50);
@@ -927,7 +976,6 @@ void loop() {
         lastKnobSwitchLevel = knobSwitchLevel;
     }
 
-    updateDemoScale();
     // Shot timing first, so screen drawing can never delay a button edge by more than one frame.
     shot.tick(millis(), gWeight, scaleOk(), targetG());
 
@@ -949,8 +997,8 @@ void loop() {
     lv_timer_handler();
     if (uiSleepRequested && !shot.active() && digitalRead(PIN_TOUCH_INT) != LOW) {
         uiSleepRequested = false;
-        enterLowPowerSleep();
+        enterSleep(true);
     }
-    if (gIdleTimer.expired(millis(), SLEEP_IDLE_MS, shot.active())) enterLowPowerSleep();
+    if (gIdleTimer.expired(millis(), SLEEP_IDLE_MS, shot.active())) enterSleep(false);
     delay(2);
 }

@@ -17,7 +17,18 @@
 #define MAX_SHOT_MS           90000   // safety: stop the shot no matter what after this long
 #define STOP_OFFSET_G         0.0f    // stop this many grams BEFORE target (to allow for drips). 0 = stop at target
 #define START_MAX_WEIGHT_G    5.0f    // refuse to start if the scale reads more than this (i.e. it was not tared)
-#define SLEEP_IDLE_MS         300000  // deep sleep after 5 minutes without user activity
+#define SLEEP_IDLE_MS         300000  // sleep after 5 minutes without user activity
+
+// ---- Sleep -----------------------------------------------------------------
+// 1 = deep sleep: lowest power; only touching the screen wakes it (the knob's
+//     pins, GPIO41/42/45, cannot wake an ESP32-S3 from deep sleep). Waking
+//     restarts the firmware, which takes about a second.
+// 0 = light sleep: more power, but pressing the knob also wakes it.
+#define USE_DEEP_SLEEP        1
+// 1 = the OFF button also powers off the Bookoo scale over Bluetooth
+//     (Themis Ultra firmware V4.0.0+; the scale ignores it while charging).
+//     The 5-minute idle sleep never turns the scale off.
+#define SCALE_OFF_WITH_DISPLAY 1
 
 // ---- Scale -----------------------------------------------------------------
 // 0 = user tares the scale by hand (default). 1 = display sends "tare + start timer".
@@ -48,8 +59,10 @@
 #define PIN_LCD_BL     46
 #define PIN_TOUCH_SDA   6
 #define PIN_TOUCH_SCL   7
-#define PIN_TOUCH_INT  13
-#define PIN_TOUCH_RST   5
+// CST816T touch: INT = GPIO5, RST = GPIO13 per Elecrow's README pin table and
+// Common_1_46.h. (These were swapped before, so touch could never wake deep sleep.)
+#define PIN_TOUCH_INT   5
+#define PIN_TOUCH_RST  13
 #define PIN_ENC_A      45
 #define PIN_ENC_B      42
 #define PIN_ENC_SW     41   // knob press button (active-low)
