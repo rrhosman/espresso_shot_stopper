@@ -189,6 +189,7 @@ If the build can't find `Panel_ST77961`, use the LovyanGFX copy from Elecrow's r
 | `LAG_DEFAULT_S` | 0.5 | starting guess for the stop lag, in seconds |
 | `LAG_MAX_S` | 2.0 | the learned lag is kept within 0 to this |
 | `LAG_LEARN_RATE` | 0.3 | how much each shot moves the learned lag (0 to 1) |
+| `SCREEN_ROTATION` | 270 | turns the screen and touch to match how the display is mounted: 0, 90, 180 or 270 |
 | `SINGLE_MAX_TARGET_G` | 25.0 | targets below this use the single-shot lag, the rest the double |
 | `START_MAX_WEIGHT_G` | 5.0 | START is refused above this ("Tare the scale first") |
 | `MAX_SHOT_MS` | 90000 | hard time limit |

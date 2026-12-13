@@ -1089,6 +1089,16 @@ void setup() {
     dispDrv.ver_res  = 360;
     dispDrv.flush_cb = flushCb;
     dispDrv.draw_buf = &drawBuf;
+    // LVGL rotates both the picture and the touch points, so the buttons stay
+    // where they are drawn.
+    static_assert(SCREEN_ROTATION == 0 || SCREEN_ROTATION == 90 ||
+                  SCREEN_ROTATION == 180 || SCREEN_ROTATION == 270,
+                  "SCREEN_ROTATION must be 0, 90, 180 or 270");
+    if (SCREEN_ROTATION != 0) {
+        dispDrv.sw_rotate = 1;
+        dispDrv.rotated = SCREEN_ROTATION == 90  ? LV_DISP_ROT_90
+                        : SCREEN_ROTATION == 180 ? LV_DISP_ROT_180 : LV_DISP_ROT_270;
+    }
     lv_disp_drv_register(&dispDrv);
 
     static lv_indev_drv_t indevDrv;

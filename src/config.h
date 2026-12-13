@@ -33,6 +33,11 @@
 // single, anything else a double (the idle screen says which).
 #define SINGLE_MAX_TARGET_G   25.0f
 
+// ---- Screen ----------------------------------------------------------------
+// Turns the picture (and touch with it) to suit how the display is mounted:
+// 0, 90, 180 or 270 degrees. (270 suits a display mounted on the right side of the machine.)
+#define SCREEN_ROTATION       270
+
 // ---- Sleep -----------------------------------------------------------------
 // 1 = deep sleep: lowest power; only touching the screen wakes it (the knob's
 //     pins, GPIO41/42/45, cannot wake an ESP32-S3 from deep sleep). Waking
